@@ -1,0 +1,51 @@
+# Business definitions. This becomes your semantic layer: later you'll inject the
+# relevant entries into the prompt. Every gold SQL in eval/ must follow these.
+
+terms:
+  valid_order:
+    definition: "An order whose status is not canceled or unavailable."
+    sql: "orders.order_status NOT IN ('canceled', 'unavailable')"
+
+  revenue:
+    definition: "Sum of item prices (excluding freight) over valid orders, in BRL."
+    sql: "SUM(order_items.price) with valid_order filter"
+    synonyms: [sales, gmv, turnover, income]
+
+  average_order_value:
+    definition: "Revenue divided by the number of distinct valid orders."
+    synonyms: [aov, average basket, average ticket]
+
+  delivered_order:
+    definition: "order_status = 'delivered' and order_delivered_customer_date is not null."
+
+  late_delivery:
+    definition: "A delivered order whose delivery DATE is after the estimated delivery DATE."
+    sql: "order_delivered_customer_date::date > order_estimated_delivery_date::date"
+    synonyms: [delayed, late order]
+
+  delivery_time_days:
+    definition: "Days from purchase to delivery to the customer, for delivered orders."
+    sql: "EXTRACT(EPOCH FROM (order_delivered_customer_date - order_purchase_timestamp)) / 86400"
+
+  customer:
+    definition: "A real person, identified by customers.customer_unique_id (NOT customer_id, which is per order)."
+
+  repeat_customer:
+    definition: "A customer (customer_unique_id) with more than one valid order."
+    synonyms: [returning customer, loyal customer]
+
+  category:
+    definition: "Product category in English, from category_translation; fall back to the Portuguese name if untranslated."
+
+# Known pitfalls. These double as categories for your error analysis.
+pitfalls:
+  - id: customer_id_trap
+    note: "Counting customer_id instead of customer_unique_id overcounts customers."
+  - id: review_fanout
+    note: "Joining reviews and items directly multiplies rows; aggregate one side first."
+  - id: payment_fanout
+    note: "Orders can have several payments; joining payments to items duplicates revenue."
+  - id: geolocation_fanout
+    note: "geolocation has many rows per zip prefix; aggregate before joining."
+  - id: portuguese_category
+    note: "Category names are Portuguese unless joined to category_translation."
