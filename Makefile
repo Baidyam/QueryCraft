@@ -1,0 +1,50 @@
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration ci sample
+
+help:  ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
+
+install:  ## Install dependencies and git hooks
+	uv sync
+	uv run pre-commit install
+
+up:  ## Start Postgres (creates schema + read-only role on first start)
+	docker compose up -d --wait db
+
+down:  ## Stop Postgres (data is kept)
+	docker compose down
+
+reset-db:  ## Wipe the database volume and re-run the init scripts
+	docker compose down -v
+	docker compose up -d --wait db
+
+load:  ## Load the full Kaggle dataset from data/olist
+	uv run querycraft load --data-dir data/olist
+
+load-sample:  ## Load the small CI sample
+	uv run querycraft load --data-dir tests/fixtures/olist_sample
+
+check-gold:  ## Verify every gold SQL runs as the read-only role
+	uv run querycraft check-gold
+
+lint:  ## Lint and check formatting
+	uv run ruff check .
+	uv run ruff format --check .
+
+format:  ## Auto-fix lint issues and format
+	uv run ruff check --fix .
+	uv run ruff format .
+
+typecheck:  ## Static type check
+	uv run mypy
+
+test:  ## Unit tests (no database needed)
+	uv run pytest -m "not integration"
+
+test-integration:  ## Integration tests (needs `make up` and DB URLs in the environment)
+	set -a && . ./.env && set +a && uv run pytest -m integration
+
+ci: lint typecheck test  ## Run the same checks as CI's first job
+	uv run querycraft validate-eval
+
+sample:  ## Rebuild the CI sample from data/olist
+	uv run python scripts/make_sample.py --src data/olist --out tests/fixtures/olist_sample

@@ -1,0 +1,18 @@
+{
+  "description": "Deterministic CI sample of the Olist dataset",
+  "source": "https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce",
+  "license": "CC BY-NC-SA 4.0 (Olist)",
+  "seed": 42,
+  "orders": 400,
+  "row_counts": {
+    "category_translation": 71,
+    "customers": 400,
+    "sellers": 276,
+    "products": 389,
+    "geolocation": 1268,
+    "orders": 400,
+    "order_items": 439,
+    "order_payments": 423,
+    "order_reviews": 401
+  }
+}

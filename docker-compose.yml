@@ -1,20 +1,41 @@
 services:
   db:
     image: postgres:16
-    container_name: text2sql-db
+    container_name: querycraft-db
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin_pw}
-      POSTGRES_DB: olist
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-olist}
+      # Consumed by sql/02_readonly_role.sh on first start
+      READER_PASSWORD: ${READER_PASSWORD:?Set READER_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      # Bound to localhost only: the database is never exposed to the network
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Scripts here run automatically on first startup, in filename order
+      # Run automatically on first startup, in filename order
       - ./sql:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin} -d olist"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
-      retries: 10
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # One-off data loader:  docker compose run --rm loader
+  loader:
+    build: .
+    profiles: ["tools"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-olist}
+      READER_DATABASE_URL: postgresql://text2sql_reader:${READER_PASSWORD}@db:5432/${POSTGRES_DB:-olist}
+      LOG_FORMAT: json
+    volumes:
+      - ./data:/app/data:ro
+    command: ["querycraft", "load", "--data-dir", "/app/data/olist"]
+
 volumes:
   pgdata:
