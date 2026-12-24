@@ -61,7 +61,7 @@ PROVIDERS: dict[str, Provider] = {
         "https://openrouter.ai/api/v1",
         "openai/gpt-5.6-luna",
         "max_tokens",
-        default_fallbacks=("deepseek/deepseek-v4.1-flash",),
+        default_fallbacks=("mistralai/mistral-small-2603",),
         reports_cost=True,
     ),
     "gemini": Provider(
@@ -83,7 +83,7 @@ PRICES: dict[str, tuple[float, float, float]] = {
     # OpenRouter list prices (openrouter.ai/api/v1/models, 2026-12-24). Only a
     # backup: OpenRouter reports the billed cost of each call itself.
     "openai/gpt-5.6-luna": (0.20, 1.20, 0.02),
-    "deepseek/deepseek-v4.1-flash": (0.13, 0.59, 0.002),
+    "mistralai/mistral-small-2603": (0.15, 0.60, 0.015),
     "gemini-3.8-flash": (0.75, 3.75, 0.075),
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
     "gpt-5.4-nano": (0.20, 1.25, 0.02),

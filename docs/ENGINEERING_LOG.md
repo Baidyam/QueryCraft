@@ -184,7 +184,7 @@ Everything that had only been tested against the temporary Postgres was re-run o
 
 ### 27. Surviving an LLM outage: primary + backup model with failover
 - **Requirement:** a default model, and a second one that answers automatically if the first is down. One OpenRouter key reaches both.
-- **Design:** the client holds an ordered model chain: primary `openai/gpt-5.6-luna`, backup `deepseek/deepseek-v4.1-flash`, from **different vendors**, so one company's outage can't take both down.
+- **Design:** the client holds an ordered model chain: primary `openai/gpt-5.6-luna`, backup `mistralai/mistral-small-2603` (Mistral Small 4; first DeepSeek, replaced at the user's request with Mistral, an EU vendor, at almost the same price), from **different vendors**, so one company's outage can't take both down.
   - **Fails over on:** timeout or connection error, 429, any 5xx (OpenRouter returns 502/503 when no host can serve a model), 404 (model retired or renamed), and schema-invalid output after one retry on the same model.
   - **Does not fail over on:** refusal, truncated output, 401/402 (bad key or no credit), or the budget guard. Retrying on another model wouldn't fix those, and would hide the real problem or waste money.
   - **Circuit breaker (minimal):** a model that failed as unavailable is skipped for `LLM_COOLDOWN_S` (60 s), so later questions don't each wait on a dead endpoint first.

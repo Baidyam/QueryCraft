@@ -81,7 +81,7 @@ QueryCraft talks to any OpenAI-compatible API. The default is **OpenRouter**: on
 | Role | Model | Price per 1M tokens (in / out) |
 |---|---|---|
 | Primary | `openai/gpt-5.6-luna` | $0.20 / $1.20 |
-| Backup, used if the primary is down | `deepseek/deepseek-v4.1-flash` | $0.13 / $0.59 |
+| Backup, used if the primary is down | `mistralai/mistral-small-2603` (Mistral Small 4) | $0.15 / $0.60 |
 
 The two come from different companies, so one vendor's outage can't take both down. If the primary
 times out, is rate-limited (429), returns a 5xx, no longer exists (404) or returns unusable output,
