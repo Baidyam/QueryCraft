@@ -122,6 +122,21 @@ one-sentence lesson worth saying out loud.
 - **Fix:** used the system Python 3.9 in a separate scratch venv only to get the Postgres binaries. The project itself still runs on 3.14 locally and 3.12 in CI and Docker.
 - **Interview angle:** "Bleeding-edge interpreters lag on binary wheels. CI and production pin a mainstream version."
 
+### 19. Docker resources were named after the folder, not the project
+- **Symptom:** once Docker worked, the image and volume came out as `text2sql-ecommerce-loader` and `text2sql-ecommerce_pgdata`.
+- **Root cause:** Compose names a project after the directory unless told otherwise, so a clone into a different folder would create different volumes and silently "lose" the database.
+- **Fix:** added `name: querycraft` at the top of `docker-compose.yml`. Resources are now `querycraft_pgdata` and `querycraft-loader` wherever the repo is cloned.
+- **Verified by:** `docker volume ls` and `docker images` after a clean `down -v` / `up`.
+- **Interview angle:** "Infrastructure names shouldn't depend on where someone happened to clone the repo."
+
+### 20. End-to-end check on real Docker (after entry 17 was fixed)
+Everything that had only been tested against the temporary Postgres was re-run on the real stack:
+- `make up`: the official `postgres:16` container ran `01_schema.sql` and `02_readonly_role.sh` on first start and bound to `127.0.0.1:5432` only.
+- `make test-integration`: 13/13 passed against the container.
+- `make load`: 1,550,922 rows in 6.5 s with strict row counts. `make check-gold`: 14 ok, 1 skipped (clarify), 0 failed.
+- Loader image: built, loaded the full dataset from inside the compose network with JSON logs, and runs as `uid=10001(app)` (not root).
+- **Interview angle:** "A workaround isn't the finish line. Once the real environment was back, I re-ran everything on it before calling the work done."
+
 ---
 
 ## Template for new entries

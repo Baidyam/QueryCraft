@@ -1,3 +1,5 @@
+name: querycraft
+
 services:
   db:
     image: postgres:16
