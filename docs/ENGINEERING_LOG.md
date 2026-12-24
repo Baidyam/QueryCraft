@@ -139,6 +139,41 @@ Everything that had only been tested against the temporary Postgres was re-run o
 
 ---
 
+## Phase B: core engine (2026-12-24)
+
+### 21. Integration tests wiped the developer's loaded database
+- **Symptom:** after `make test-integration`, the local database had 400 orders instead of 99,441.
+- **Root cause:** the tests load the CI sample with `TRUNCATE` + `COPY`, and they read the same `ADMIN_DATABASE_URL` as the app, so they ran against the developer's real database.
+- **Fix:** tests now read only `TEST_ADMIN_DATABASE_URL` / `TEST_READER_DATABASE_URL`. `make test-integration` starts a separate `db-test` container (port 55432, data in RAM via tmpfs, same init scripts), so the dev database can't be touched by accident.
+- **Verified by:** full load (99,441 orders), then `make test-integration` (23 passed), then the dev database still has 99,441 orders.
+- **Interview angle:** "Destructive test fixtures must not be able to find production-like data. Tests get their own connection settings and their own disposable database."
+
+### 22. The read-only role couldn't see foreign keys through information_schema
+- **Symptom:** the schema description for the model needs join paths, but `information_schema.table_constraints` returns no constraints for a role that has only `SELECT`.
+- **Root cause:** the SQL standard's information_schema shows constraints only on tables the role owns or has non-SELECT privileges on.
+- **Fix:** `catalog.py` reads `pg_catalog` (`pg_constraint`, `pg_attribute`, `pg_description`), which every role can read.
+- **Verified by:** `test_reader_sees_all_tables_and_foreign_keys` (connected as the reader: 9 tables, all FKs, composite PKs).
+- **Interview angle:** "Least-privilege roles change what metadata you can see. Test catalog code as the restricted user, not as admin."
+
+### 23. Prompt caching has a minimum prefix size
+- **Symptom (risk):** a cache marker on a prefix that's too short is silently ignored: no error, just `cache_read_input_tokens = 0` and full price on every call.
+- **Check:** the stable prefix (instructions + schema + glossary + examples) is about 2,600 tokens. The minimum for Claude Opus 5.6 is 512 tokens (older models: 1,024–4,096), so it caches.
+- **Design:** the prefix is byte-for-byte deterministic (sorted tables, no timestamps), and the question goes only in the user message (`test_stable_prefix_is_deterministic_and_has_no_question`). Cache-read tokens are logged on every call.
+- **Interview angle:** "Caching is a prefix match. I keep the prefix deterministic, put volatile input last, and monitor cache-read tokens, because a cache miss is silent."
+
+### 24. Few-shot examples must not leak eval answers
+- **Risk:** reusing eval questions as prompt examples would make the model look far more accurate than it is (train/test contamination).
+- **Fix:** separate `semantic/examples.jsonl` (7 examples covering each pitfall plus a clarify and a refuse). `querycraft validate-eval` fails if any example question matches an eval question. Example SQL is executed in the integration tests.
+- **Interview angle:** "Anything the model sees at inference time is training data for evaluation purposes. Keep it disjoint from the test set, and enforce that in CI."
+
+### 25. Choosing the cost-gate threshold from measurements, not guesses
+- **Measured:** `EXPLAIN` total cost of all 14 gold queries ranged from 2,114 to 27,001. Accidental cross joins cost 1.76e8 (items × payments) and 1.3e9 (geolocation × orders).
+- **Decision:** default `QUERY_MAX_COST = 1,000,000`: 37x headroom over the heaviest legitimate query, and more than 100x below the cheapest runaway.
+- **Side finding:** a cost test failed on the 400-order CI sample because a cross join over tiny tables really is cheap. Planner costs scale with data, so thresholds must be tested at the data size they're meant for.
+- **Interview angle:** "I set limits from measured distributions of good and bad cases, and I remember that cost estimates depend on data volume."
+
+---
+
 ## Template for new entries
 
 ```markdown

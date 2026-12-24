@@ -1,6 +1,6 @@
 # QueryCraft: end-to-end production architecture
 
-**Status:** design, living document. Phase A (foundation and safety) is built; Phases B–D implement the rest.
+**Status:** living document. Phase A (foundation and safety) and Phase B (core engine) are built (Phase B awaits its first live run with Claude); Phases C–D implement the rest.
 **Goal:** a business user types a question in plain English and gets a correct, safe, explained answer from the Olist database in seconds, or a clarifying question when the request is ambiguous.
 
 ---
@@ -237,7 +237,7 @@ The result cache and prompt cache make repeated questions much cheaper. Effort l
 | Phase | Deliverables | Done when |
 |---|---|---|
 | **A: foundation** ✅ | secure role, SQL guard, safe executor, validated loader, package, tests, CI, container | 64 tests green, CI green |
-| **B: core engine** | schema catalog, context builder, glossary matching, Claude generation with structured output, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
+| **B: core engine** (built; live run pending) | schema catalog, context builder, glossary matching, Claude generation with structured output, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C: evaluation** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
 | **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |

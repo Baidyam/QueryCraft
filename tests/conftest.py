@@ -13,21 +13,26 @@ EVAL_PATH = ROOT / "eval" / "seed_questions.jsonl"
 GLOSSARY_PATH = ROOT / "semantic" / "glossary.yaml"
 
 
+# Integration tests TRUNCATE and reload tables, so they use their own TEST_*
+# URLs and never the ADMIN/READER URLs of your development database.
+# `make test-integration` starts the throwaway `db-test` container and sets them.
+
+
 def _env_or_skip(name: str) -> str:
     value = os.environ.get(name)
     if not value:
-        pytest.skip(f"{name} not set; integration tests need a running Postgres")
+        pytest.skip(f"{name} not set; run `make test-integration` (uses a throwaway database)")
     return value
 
 
 @pytest.fixture(scope="session")
 def admin_url() -> str:
-    return _env_or_skip("ADMIN_DATABASE_URL")
+    return _env_or_skip("TEST_ADMIN_DATABASE_URL")
 
 
 @pytest.fixture(scope="session")
 def reader_url() -> str:
-    return _env_or_skip("READER_DATABASE_URL")
+    return _env_or_skip("TEST_READER_DATABASE_URL")
 
 
 @pytest.fixture(scope="session")

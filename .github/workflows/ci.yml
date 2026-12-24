@@ -47,6 +47,9 @@ jobs:
       READER_PASSWORD: ci-reader-pw
       ADMIN_DATABASE_URL: postgresql://admin:ci-admin-pw@localhost:5432/olist
       READER_DATABASE_URL: postgresql://text2sql_reader:ci-reader-pw@localhost:5432/olist
+      # CI's database is throwaway, so tests may use it directly.
+      TEST_ADMIN_DATABASE_URL: postgresql://admin:ci-admin-pw@localhost:5432/olist
+      TEST_READER_DATABASE_URL: postgresql://text2sql_reader:ci-reader-pw@localhost:5432/olist
     steps:
       - uses: actions/checkout@v4
       # Uses the real compose file and init scripts, exactly as developers do.

@@ -27,6 +27,21 @@ class Settings(BaseSettings):
     # Per-query limits, enforced by the application on every reader query.
     query_timeout_ms: int = Field(default=15_000, gt=0, le=300_000)
     query_max_rows: int = Field(default=1_000, gt=0, le=100_000)
+    # Reject plans whose EXPLAIN total cost exceeds this. Heaviest gold query
+    # costs ~27k; accidental cross joins cost 1e8+ (see docs/ENGINEERING_LOG.md).
+    query_max_cost: float = Field(default=1_000_000, gt=0)
+
+    # LLM (Claude). Credentials are resolved by the Anthropic SDK itself:
+    # ANTHROPIC_API_KEY, or a profile from `ant auth login`.
+    llm_model: str = "claude-opus-5-6"
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    llm_answer_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
+    llm_max_tokens: int = Field(default=16_000, gt=0, le=128_000)
+    llm_timeout_s: float = Field(default=120.0, gt=0)
+    # Server-side fallback model if the primary model declines a request.
+    llm_fallbacks: bool = True
+    # How many times a failed or rejected SQL draft is sent back for repair.
+    max_repairs: int = Field(default=2, ge=0, le=5)
 
     def require_admin_url(self) -> str:
         if self.admin_database_url is None:

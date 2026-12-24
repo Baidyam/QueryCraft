@@ -18,17 +18,22 @@ safety controls so model-generated SQL can never damage or overload the database
 src/querycraft/
   config.py          typed settings from env / .env (secrets wrapped, never logged)
   log.py             console or JSON logging
-  sql_guard.py       app-level SQL guard: one read-only statement, no writes/SET/dangerous functions
-  db.py              run_readonly_query: guard + READ ONLY txn + per-query timeout + row cap
+  sql_guard.py       app-level SQL guard: one read-only statement, catalog tables only, no writes/SET/dangerous functions
+  db.py              run_readonly_query: guard + cost gate (EXPLAIN) + READ ONLY txn + timeout + row cap
+  catalog.py         schema description for the model, read from pg_catalog
+  prompts.py         cache-friendly prompt: stable prefix (instructions, schema, glossary, examples) + question
+  llm.py             Claude client: structured output, prompt caching, refusal fallback, cost tracking
+  pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer
   loader.py          atomic, validated CSV -> Postgres loader
   eval_set.py        eval set schema + validation
-  semantic.py        glossary schema + validation
+  semantic.py        glossary + few-shot example schemas, term matching
   gold_check.py      runs every gold SQL through the guard as the read-only role
   cli.py             `querycraft` command
 sql/
   01_schema.sql      tables, keys, indexes, column comments (LLM context)
   02_readonly_role.sh read-only role; password from READER_PASSWORD env var
 semantic/glossary.yaml     business definitions and known pitfalls
+semantic/examples.jsonl    few-shot examples (kept disjoint from the eval set)
 eval/seed_questions.jsonl  eval questions tagged by difficulty and pitfall
 tests/                     unit + integration tests; fixtures/olist_sample = small CI dataset
 scripts/make_sample.py     rebuilds the CI sample from the full dataset
@@ -66,6 +71,27 @@ make load          # full dataset; strict row-count check, all-or-nothing
 make check-gold    # every gold SQL runs as the read-only role
 ```
 
+### Ask questions
+
+Connect Claude once (credentials are read by the Anthropic SDK, never stored in the repo):
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+```
+
+Then:
+
+```bash
+make ask Q="What is the average order value?"
+uv run querycraft ask "Show me the best sellers"          # -> clarifying question
+uv run querycraft ask "Revenue by state in 2018" --json   # full result, tokens, cost, timings
+uv run querycraft schema                                   # what the model is told about the DB
+```
+
+Default model: `claude-opus-5-6` at `medium` effort (set `LLM_MODEL` / `LLM_EFFORT` in `.env`).
+Claude Opus 5.6 requires 30-day data retention at Anthropic; for zero data retention use
+`LLM_MODEL=claude-opus-5-5`.
+
 `make help` lists all commands. The loader can also run as a container:
 `docker compose --profile tools run --rm loader`.
 
@@ -90,7 +116,7 @@ If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to
 
 ```bash
 make ci                 # lint, format check, mypy, unit tests, eval validation
-make test-integration   # needs `make up`; loads the CI sample and tests the safety layers
+make test-integration   # starts a throwaway test DB (never touches your data) and runs DB tests
 ```
 
 CI (GitHub Actions) runs the same checks, then starts Postgres with the real
@@ -117,7 +143,7 @@ is a small derived subset used only for automated tests.
 
 - [x] Phase 1: schema, loader, glossary, seed eval set
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
-- [ ] Phase B: core engine: schema + glossary context, SQL generation, self-correction
+- [x] Phase B: core engine: schema + glossary context, Claude SQL generation, cost gate, self-repair, `querycraft ask`
 - [ ] Phase C: eval harness: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model
