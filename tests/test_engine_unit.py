@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import httpx2 as httpx
+import openai
 import pytest
 
 from querycraft.catalog import Column, ForeignKey, SchemaCatalog, Table
 from querycraft.config import ConfigError, Settings
 from querycraft.llm import (
+    CONSERVATIVE_PRICE,
     PROVIDERS,
     SQL_DRAFT_SCHEMA,
     BudgetExceededError,
     Conversation,
     LLMError,
+    LLMOutputError,
     LLMRefusalError,
+    LLMUnavailableError,
     OpenAICompatibleClient,
     SpendLedger,
     Usage,
@@ -65,6 +71,8 @@ def _isolated_spend_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "LLM_PRICE_INPUT",
         "LLM_PRICE_OUTPUT",
         "LLM_BUDGET_USD",
+        "LLM_FALLBACK_MODELS",
+        "LLM_COOLDOWN_S",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -156,31 +164,49 @@ def test_allowlist_rejects_other_tables(sql: str, reason: str) -> None:
 
 
 # ----------------------------------------------------------------- LLM client
+PRIMARY = PROVIDERS["openrouter"].default_model
+BACKUP = PROVIDERS["openrouter"].default_fallbacks[0]
+
+
+def _status_error(cls: type[openai.APIStatusError], code: int) -> openai.APIStatusError:
+    req = httpx.Request("POST", "https://x")
+    return cls("boom", response=httpx.Response(code, request=req), body=None)
+
+
 def test_draft_schema_is_strict() -> None:
     assert SQL_DRAFT_SCHEMA["additionalProperties"] is False
     assert set(SQL_DRAFT_SCHEMA["required"]) == set(SQL_DRAFT_SCHEMA["properties"])
     assert "title" not in SQL_DRAFT_SCHEMA and "title" not in str(SQL_DRAFT_SCHEMA["properties"])
 
 
-def test_request_shape_defaults_to_gemini() -> None:
+def test_default_is_openrouter_with_two_vendors() -> None:
+    client = _client(FakeOpenAI([]))
+    assert client.models == [PRIMARY, BACKUP]
+    assert PRIMARY.split("/")[0] != BACKUP.split("/")[0]  # different companies
+
+
+def test_openrouter_request_shape() -> None:
     fake = FakeOpenAI([response(payload=GOOD)])
-    client = _client(fake)
-    gen = client.generate(Conversation("PREFIX", [{"role": "user", "content": "q"}]))
+    gen = _client(fake).generate(Conversation("PREFIX", [{"role": "user", "content": "q"}]))
 
     call = fake.calls[0]
-    assert call["model"] == PROVIDERS["gemini"].default_model
+    assert call["model"] == PRIMARY
     assert call["messages"][0] == {"role": "system", "content": "PREFIX"}
     assert call["messages"][1] == {"role": "user", "content": "q"}
     rf = call["response_format"]
     assert rf["type"] == "json_schema" and rf["json_schema"]["strict"] is True
     assert call["max_tokens"] == 4000
+    assert call["extra_body"] == {"usage": {"include": True}}
     assert "reasoning_effort" not in call and "temperature" not in call
     assert gen.draft.sql == "SELECT 1"
-    assert (
-        gen.assistant_content == '{"intent": "answer", "sql": "SELECT 1", '
-        '"clarifying_question": null, "assumptions": [], "terms_used": []}'
-    )
+    assert gen.model == PRIMARY and gen.usage.models == [PRIMARY]
     assert gen.usage.cache_read_tokens == 2500
+
+
+def test_openrouter_reasoning_goes_in_extra_body() -> None:
+    fake = FakeOpenAI([response(payload=GOOD)])
+    _client(fake, llm_reasoning_effort="low").generate(Conversation("P", []))
+    assert fake.calls[0]["extra_body"]["reasoning"] == {"effort": "low"}
 
 
 def test_openai_uses_max_completion_tokens_and_effort() -> None:
@@ -191,49 +217,65 @@ def test_openai_uses_max_completion_tokens_and_effort() -> None:
     call = fake.calls[0]
     assert call["model"] == "gpt-5.4-nano"
     assert call["max_completion_tokens"] == 4000 and "max_tokens" not in call
-    assert call["reasoning_effort"] == "minimal"
+    assert call["reasoning_effort"] == "minimal" and "extra_body" not in call
 
 
 def test_missing_api_key_is_a_config_error() -> None:
-    with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
-        OpenAICompatibleClient(_settings(gemini_api_key=None))
+    with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
+        OpenAICompatibleClient(_settings(openrouter_api_key=None))
 
 
 def test_ollama_needs_no_key_and_is_free() -> None:
     client = OpenAICompatibleClient(_settings(llm_provider="ollama"))
-    assert client.prices == (0.0, 0.0, 0.0)
+    assert set(client.prices.values()) == {(0.0, 0.0, 0.0)}
 
 
-def test_unknown_model_requires_explicit_prices() -> None:
+def test_unknown_model_pricing() -> None:
+    # Providers that don't report cost need a price, or the guard can't work.
     with pytest.raises(ConfigError, match="LLM_PRICE_INPUT"):
-        price_for(_settings(llm_model="some-new-model"), "some-new-model")
-    s = _settings(llm_model="x", llm_price_input=1.0, llm_price_output=2.0)
+        price_for(_settings(llm_provider="gemini"), "some-new-model")
+    s = _settings(llm_provider="gemini", llm_price_input=1.0, llm_price_output=2.0)
     assert price_for(s, "x") == (1.0, 2.0, 1.0)
+    # OpenRouter reports cost; the backup estimate for unknown models is high on purpose.
+    assert price_for(_settings(), "vendor/new-model") == CONSERVATIVE_PRICE
+
+
+def test_reported_cost_beats_price_table() -> None:
+    raw = response()
+    raw.usage.cost = 0.0123
+    assert usage_from_response((1.0, 1.0, 1.0), raw, latency_ms=1).cost_usd == 0.0123
+
+
+def test_cost_estimate_uses_cached_price() -> None:
+    prices = (0.20, 1.25, 0.02)
+    u = usage_from_response(prices, response(), latency_ms=10)
+    # 500 uncached in * 0.20 + 2500 cached * 0.02 + 50 out * 1.25, per million
+    assert u.cost_usd == pytest.approx((500 * 0.20 + 2500 * 0.02 + 50 * 1.25) / 1e6)
 
 
 def test_fenced_json_is_accepted() -> None:
-    import json
-
     fake = FakeOpenAI([response(text="```json\n" + json.dumps(GOOD) + "\n```")])
     assert _client(fake).generate(Conversation("P", [])).draft.sql == "SELECT 1"
 
 
-def test_invalid_output_is_retried_once() -> None:
+def test_invalid_output_is_retried_once_on_same_model() -> None:
     fake = FakeOpenAI([response(text="not json"), response(payload=GOOD)])
     gen = _client(fake).generate(Conversation("P", []))
-    assert len(fake.calls) == 2 and gen.usage.calls == 2
+    assert [c["model"] for c in fake.calls] == [PRIMARY, PRIMARY]
+    assert gen.usage.calls == 2
 
 
-def test_invalid_output_twice_raises() -> None:
+def test_invalid_output_twice_raises_without_backup() -> None:
     fake = FakeOpenAI([response(text="not json"), response(text="{}")])
-    with pytest.raises(LLMError, match="invalid structured output"):
-        _client(fake).generate(Conversation("P", []))
+    with pytest.raises(LLMOutputError, match="invalid structured output"):
+        _client(fake, llm_fallback_models="").generate(Conversation("P", []))
 
 
-def test_refusal_raises_refusal_error() -> None:
+def test_refusal_raises_and_does_not_fail_over() -> None:
     fake = FakeOpenAI([response(text="", refusal="I can't help with that")])
     with pytest.raises(LLMRefusalError, match="can't help"):
         _client(fake).generate(Conversation("P", []))
+    assert len(fake.calls) == 1
 
 
 def test_truncated_output_is_not_parsed() -> None:
@@ -249,11 +291,66 @@ def test_explain_returns_text_without_schema() -> None:
     assert "response_format" not in fake.calls[0]
 
 
-def test_cost_estimate_uses_cached_price() -> None:
-    prices = (0.20, 1.25, 0.02)
-    u = usage_from_response(prices, response(), latency_ms=10)
-    # 500 uncached in * 0.20 + 2500 cached * 0.02 + 50 out * 1.25, per million
-    assert u.cost_usd == pytest.approx((500 * 0.20 + 2500 * 0.02 + 50 * 1.25) / 1e6)
+# ----------------------------------------------------------------- failover
+@pytest.mark.parametrize(
+    "error",
+    [
+        _status_error(openai.RateLimitError, 429),
+        _status_error(openai.InternalServerError, 500),
+        _status_error(openai.APIStatusError, 503),
+        _status_error(openai.NotFoundError, 404),
+        openai.APIConnectionError(request=httpx.Request("POST", "https://x")),
+    ],
+    ids=["429", "500", "503", "404-model-gone", "connection"],
+)
+def test_primary_down_fails_over_to_backup(error: Exception) -> None:
+    fake = FakeOpenAI([error, response(payload=GOOD)])
+    gen = _client(fake).generate(Conversation("P", []))
+    assert [c["model"] for c in fake.calls] == [PRIMARY, BACKUP]
+    assert gen.model == BACKUP
+
+
+def test_bad_output_from_primary_fails_over() -> None:
+    fake = FakeOpenAI([response(text="nope"), response(text="nope"), response(payload=GOOD)])
+    gen = _client(fake).generate(Conversation("P", []))
+    assert gen.model == BACKUP and gen.usage.calls == 3  # failed calls still count
+
+
+def test_auth_error_does_not_fail_over() -> None:
+    fake = FakeOpenAI([_status_error(openai.AuthenticationError, 401)])
+    with pytest.raises(LLMError, match="401"):
+        _client(fake).generate(Conversation("P", []))
+    assert len(fake.calls) == 1
+
+
+def test_all_models_down_raises_unavailable() -> None:
+    fake = FakeOpenAI([_status_error(openai.InternalServerError, 500)] * 2)
+    with pytest.raises(LLMUnavailableError, match="all models failed"):
+        _client(fake).generate(Conversation("P", []))
+
+
+def test_failed_model_is_skipped_during_cooldown() -> None:
+    now = [1000.0]
+    fake = FakeOpenAI(
+        [
+            _status_error(openai.InternalServerError, 500),  # q1: primary down
+            response(payload=GOOD),  # q1: backup
+            response(payload=GOOD),  # q2: straight to backup (cooldown)
+            response(payload=GOOD),  # q3: cooldown over, primary again
+        ]
+    )
+    client = OpenAICompatibleClient(_settings(llm_cooldown_s=60), client=fake, clock=lambda: now[0])
+    client.generate(Conversation("P", []))
+    now[0] += 30
+    client.generate(Conversation("P", []))
+    now[0] += 31
+    client.generate(Conversation("P", []))
+    assert [c["model"] for c in fake.calls] == [PRIMARY, BACKUP, BACKUP, PRIMARY]
+
+
+def test_fallback_list_is_configurable() -> None:
+    client = _client(FakeOpenAI([]), llm_model="a/x", llm_fallback_models="b/y, c/z ,a/x")
+    assert client.models == ["a/x", "b/y", "c/z"]
 
 
 # ----------------------------------------------------------------- budget guard
@@ -273,15 +370,3 @@ def test_calls_are_refused_once_budget_is_spent(tmp_path: Path) -> None:
     with pytest.raises(BudgetExceededError, match="budget reached"):
         client.generate(Conversation("P", []))
     assert len(fake.calls) == 1  # the second request never left the process
-
-
-def test_api_errors_are_mapped() -> None:
-    import httpx2 as httpx
-    import openai
-
-    req = httpx.Request("POST", "https://x")
-    err = openai.RateLimitError("slow down", response=httpx.Response(429, request=req), body=None)
-    from querycraft.llm import LLMUnavailableError
-
-    with pytest.raises(LLMUnavailableError):
-        _client(FakeOpenAI([err])).generate(Conversation("P", []))

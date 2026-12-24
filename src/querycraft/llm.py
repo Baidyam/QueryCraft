@@ -1,10 +1,17 @@
 """LLM integration: turn a prompt into a validated SqlDraft, and results into
 a short answer. Provider-neutral.
 
-One client speaks the OpenAI chat-completions protocol, which Gemini, Mistral
-and Ollama also expose, so switching provider is a config change
-(LLM_PROVIDER), not a code change. The rest of the system depends only on the
-SqlGenerator protocol.
+One client speaks the OpenAI chat-completions protocol, which OpenRouter,
+Gemini, Mistral and Ollama also expose, so switching provider is a config
+change (LLM_PROVIDER), not a code change. The rest of the system depends only
+on the SqlGenerator protocol.
+
+Failover: the client holds an ordered list of models (primary + backups). If a
+model is unavailable (connection error, timeout, 429, 5xx, model not found) or
+returns unusable output, the next one is tried, and an unavailable model is
+skipped for LLM_COOLDOWN_S seconds (a minimal circuit breaker). Refusals,
+truncation, auth errors and the budget guard do NOT fail over: another model
+would not fix them.
 
 Design points:
 * Structured output: response_format = strict JSON schema. Some providers
@@ -21,9 +28,10 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 import openai
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -31,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from querycraft.config import ConfigError, Settings
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -39,11 +48,22 @@ class Provider:
     default_model: str
     token_param: str  # name of the max-output-tokens parameter
     needs_key: bool = True
+    default_fallbacks: tuple[str, ...] = ()
+    reports_cost: bool = False  # response.usage.cost holds the billed USD
 
 
 # Model names and prices change often: check the provider's console and
 # override with LLM_MODEL / LLM_PRICE_INPUT / LLM_PRICE_OUTPUT as needed.
 PROVIDERS: dict[str, Provider] = {
+    # One key, many vendors. Primary and backup come from different companies,
+    # so one vendor's outage can't take both down.
+    "openrouter": Provider(
+        "https://openrouter.ai/api/v1",
+        "openai/gpt-5.6-luna",
+        "max_tokens",
+        default_fallbacks=("deepseek/deepseek-v4.1-flash",),
+        reports_cost=True,
+    ),
     "gemini": Provider(
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         "gemini-3.8-flash",
@@ -60,6 +80,10 @@ PROVIDERS: dict[str, Provider] = {
 # as of December 2026, approximate. A free tier (Gemini) or local model costs
 # $0 in reality; the ledger then over-estimates, which is the safe direction.
 PRICES: dict[str, tuple[float, float, float]] = {
+    # OpenRouter list prices (openrouter.ai/api/v1/models, 2026-12-24). Only a
+    # backup: OpenRouter reports the billed cost of each call itself.
+    "openai/gpt-5.6-luna": (0.20, 1.20, 0.02),
+    "deepseek/deepseek-v4.1-flash": (0.13, 0.59, 0.002),
     "gemini-3.8-flash": (0.75, 3.75, 0.075),
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
     "gpt-5.4-nano": (0.20, 1.25, 0.02),
@@ -68,6 +92,9 @@ PRICES: dict[str, tuple[float, float, float]] = {
     "mistral-small-latest": (0.15, 0.60, 0.15),
 }
 LOCAL_PROVIDERS = {"ollama"}
+# Used only if a cost-reporting provider omits the cost for a model we have no
+# price for: deliberately high, so the ledger over-counts rather than under-counts.
+CONSERVATIVE_PRICE = (10.0, 40.0, 10.0)
 
 
 class SqlDraft(BaseModel):
@@ -102,6 +129,14 @@ class LLMUnavailableError(LLMError):
     """Network, rate limit or server error after the SDK's own retries."""
 
 
+class LLMModelNotFoundError(LLMUnavailableError):
+    """The provider doesn't serve this model (renamed, retired, typo)."""
+
+
+class LLMOutputError(LLMError):
+    """The model's output didn't match the SqlDraft schema, even after a retry."""
+
+
 class LLMRefusalError(LLMError):
     """The model declined the request."""
 
@@ -119,6 +154,7 @@ class Usage:
     calls: int = 0
     cost_usd: float = 0.0
     latency_ms: float = 0.0
+    models: list[str] = field(default_factory=list)  # which models served the calls
 
     def add(self, other: Usage) -> None:
         self.input_tokens += other.input_tokens
@@ -128,6 +164,7 @@ class Usage:
         self.calls += other.calls
         self.cost_usd = round(self.cost_usd + other.cost_usd, 9)
         self.latency_ms = round(self.latency_ms + other.latency_ms, 1)
+        self.models += [m for m in other.models if m not in self.models]
 
 
 def price_for(settings: Settings, model: str) -> tuple[float, float, float]:
@@ -137,21 +174,30 @@ def price_for(settings: Settings, model: str) -> tuple[float, float, float]:
         return (settings.llm_price_input, settings.llm_price_output, settings.llm_price_input)
     if model in PRICES:
         return PRICES[model]
+    if PROVIDERS[settings.llm_provider].reports_cost:
+        return CONSERVATIVE_PRICE
     raise ConfigError(
         f"no price known for model '{model}': set LLM_PRICE_INPUT and LLM_PRICE_OUTPUT "
         "(USD per million tokens) so the budget guard can work"
     )
 
 
-def usage_from_response(prices: tuple[float, float, float], raw: Any, latency_ms: float) -> Usage:
+def usage_from_response(
+    prices: tuple[float, float, float], raw: Any, latency_ms: float, model: str = ""
+) -> Usage:
     u = raw.usage
     inp = int(getattr(u, "prompt_tokens", 0) or 0)
     out = int(getattr(u, "completion_tokens", 0) or 0)
     details = getattr(u, "prompt_tokens_details", None)
     cached = int(getattr(details, "cached_tokens", 0) or 0)
-    p_in, p_out, p_cached = prices
-    cost = ((inp - cached) * p_in + cached * p_cached + out * p_out) / 1_000_000
-    return Usage(inp, out, cached, 0, 1, round(cost, 9), round(latency_ms, 1))
+    reported = getattr(u, "cost", None)  # OpenRouter: the USD actually billed
+    if isinstance(reported, int | float) and not isinstance(reported, bool):
+        cost = float(reported)
+    else:
+        p_in, p_out, p_cached = prices
+        cost = ((inp - cached) * p_in + cached * p_cached + out * p_out) / 1_000_000
+    models = [model] if model else []
+    return Usage(inp, out, cached, 0, 1, round(cost, 9), round(latency_ms, 1), models)
 
 
 class SpendLedger:
@@ -195,6 +241,7 @@ class Generation:
     draft: SqlDraft
     assistant_content: Any  # passed back unchanged on repair turns
     usage: Usage
+    model: str = ""  # the model that produced the draft
 
 
 @dataclass
@@ -227,14 +274,21 @@ ANSWER_SYSTEM = (
 
 
 class OpenAICompatibleClient:
-    """SqlGenerator for any OpenAI-compatible chat API (OpenAI, Gemini, Mistral, Ollama)."""
+    """SqlGenerator for any OpenAI-compatible chat API, with model failover."""
 
-    def __init__(self, settings: Settings, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        client: Any | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.settings = settings
         self.provider = PROVIDERS[settings.llm_provider]
-        self.model = settings.llm_model or self.provider.default_model
-        self.prices = price_for(settings, self.model)
+        self.models = _model_chain(settings, self.provider)
+        self.prices = {m: price_for(settings, m) for m in self.models}
         self.ledger = SpendLedger(Path(settings.llm_spend_file), settings.llm_budget_usd)
+        self._clock = clock
+        self._down_until: dict[str, float] = {}
         if client is None:
             key = settings.api_key_for(settings.llm_provider)
             if self.provider.needs_key and not key:
@@ -245,34 +299,56 @@ class OpenAICompatibleClient:
                 api_key=key or "not-needed",
                 base_url=settings.llm_base_url or self.provider.base_url,
                 timeout=settings.llm_timeout_s,
+                max_retries=settings.llm_max_retries,
             )
         self.client = client
 
+    @property
+    def model(self) -> str:
+        return self.models[0]
+
     # -------------------------------------------------------------- transport
-    def _complete(self, messages: list[dict[str, Any]], **extra: Any) -> tuple[Any, Usage]:
+    def _complete(
+        self, model: str, messages: list[dict[str, Any]], **extra: Any
+    ) -> tuple[Any, Usage]:
         self.ledger.check()
         kwargs: dict[str, Any] = {
-            "model": self.model,
+            "model": model,
             "messages": messages,
             self.provider.token_param: self.settings.llm_max_tokens,
             **extra,
         }
-        if self.settings.llm_reasoning_effort:
-            kwargs["reasoning_effort"] = self.settings.llm_reasoning_effort
+        effort = self.settings.llm_reasoning_effort
+        if self.settings.llm_provider == "openrouter":
+            body: dict[str, Any] = {"usage": {"include": True}}  # ask for billed cost
+            if effort:
+                body["reasoning"] = {"effort": effort}
+            kwargs["extra_body"] = body
+        elif effort:
+            kwargs["reasoning_effort"] = effort
         start = time.perf_counter()
         try:
             raw = self.client.chat.completions.create(**kwargs)
-        except (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError) as e:
-            raise LLMUnavailableError(f"{type(e).__name__}: {e}") from e
+        except openai.NotFoundError as e:
+            raise LLMModelNotFoundError(f"model '{model}' not found: {e.message}") from e
+        except (
+            openai.APIConnectionError,
+            openai.RateLimitError,
+            openai.InternalServerError,
+        ) as e:
+            raise LLMUnavailableError(f"{model}: {type(e).__name__}: {e}") from e
         except openai.APIStatusError as e:
+            if e.status_code >= 500:  # OpenRouter uses 502/503 when no host can serve
+                raise LLMUnavailableError(f"{model}: HTTP {e.status_code}: {e.message}") from e
             raise LLMError(f"{type(e).__name__} ({e.status_code}): {e.message}") from e
-        usage = usage_from_response(self.prices, raw, (time.perf_counter() - start) * 1000)
-        self.ledger.record(self.model, usage)
+        latency = (time.perf_counter() - start) * 1000
+        usage = usage_from_response(self.prices[model], raw, latency, model)
+        self.ledger.record(model, usage)
         log.info(
             "llm call",
             extra={
                 "provider": self.settings.llm_provider,
-                "model": self.model,
+                "model": model,
                 "finish": raw.choices[0].finish_reason if raw.choices else None,
                 "in": usage.input_tokens,
                 "cached": usage.cache_read_tokens,
@@ -283,6 +359,29 @@ class OpenAICompatibleClient:
         )
         return raw, usage
 
+    def _with_failover(self, call: Callable[[str], T]) -> T:
+        """Run call(model) on each model in order until one succeeds."""
+        now = self._clock()
+        healthy = [m for m in self.models if self._down_until.get(m, 0.0) <= now]
+        order = healthy or self.models  # all cooling down: try them anyway
+        last: LLMError | None = None
+        errors: list[str] = []
+        for i, model in enumerate(order):
+            try:
+                return call(model)
+            except (LLMUnavailableError, LLMOutputError) as e:
+                if isinstance(e, LLMUnavailableError):
+                    self._down_until[model] = self._clock() + self.settings.llm_cooldown_s
+                last = e
+                errors.append(str(e))
+                if i + 1 < len(order):
+                    log.warning(
+                        "llm failover",
+                        extra={"failed": model, "next": order[i + 1], "error": str(e)},
+                    )
+        kind = type(last) if last is not None else LLMUnavailableError
+        raise kind("all models failed: " + " | ".join(errors)) from last
+
     # -------------------------------------------------------------- SQL draft
     def generate(self, conv: Conversation) -> Generation:
         messages = [{"role": "system", "content": conv.system_prefix}, *conv.messages]
@@ -290,29 +389,33 @@ class OpenAICompatibleClient:
             "type": "json_schema",
             "json_schema": {"name": "sql_draft", "strict": True, "schema": SQL_DRAFT_SCHEMA},
         }
-        total = Usage()
-        last_error = "no response"
-        for attempt in (1, 2):  # one retry on malformed output
-            raw, usage = self._complete(messages, response_format=response_format)
-            total.add(usage)
-            if not raw.choices:
-                last_error = "no choices returned"
-                continue
-            choice = raw.choices[0]
-            refusal = getattr(choice.message, "refusal", None)
-            if refusal:
-                raise LLMRefusalError(f"model declined the request: {refusal}")
-            if choice.finish_reason == "length":
-                raise LLMError("output cut off (finish_reason=length): raise LLM_MAX_TOKENS")
-            text = choice.message.content or ""
-            try:
-                draft = SqlDraft.model_validate_json(_extract_json(text))
-            except (ValidationError, ValueError) as e:
-                last_error = f"invalid structured output: {str(e).splitlines()[0]}"
-                log.warning("retrying after bad output", extra={"attempt": attempt})
-                continue
-            return Generation(draft, text, total)
-        raise LLMError(last_error)
+        spent = Usage()  # includes calls on models that failed over
+
+        def attempt(model: str) -> Generation:
+            last_error = "no response"
+            for n in (1, 2):  # one retry on malformed output, per model
+                raw, usage = self._complete(model, messages, response_format=response_format)
+                spent.add(usage)
+                if not raw.choices:
+                    last_error = "no choices returned"
+                    continue
+                choice = raw.choices[0]
+                refusal = getattr(choice.message, "refusal", None)
+                if refusal:
+                    raise LLMRefusalError(f"model declined the request: {refusal}")
+                if choice.finish_reason == "length":
+                    raise LLMError("output cut off (finish_reason=length): raise LLM_MAX_TOKENS")
+                text = choice.message.content or ""
+                try:
+                    draft = SqlDraft.model_validate_json(_extract_json(text))
+                except (ValidationError, ValueError) as e:
+                    last_error = f"invalid structured output: {str(e).splitlines()[0]}"
+                    log.warning("retrying after bad output", extra={"model": model, "attempt": n})
+                    continue
+                return Generation(draft, text, spent, model)
+            raise LLMOutputError(f"{model}: {last_error}")
+
+        return self._with_failover(attempt)
 
     # -------------------------------------------------------------- answer
     def explain(
@@ -329,13 +432,34 @@ class OpenAICompatibleClient:
             f"Result ({len(rows)} rows{', truncated' if truncated else ''}; first 30 shown):\n"
             f"{json.dumps(preview, default=str, ensure_ascii=False)}"
         )
-        raw, usage = self._complete(
-            [{"role": "system", "content": ANSWER_SYSTEM}, {"role": "user", "content": content}]
-        )
-        text = (raw.choices[0].message.content or "").strip() if raw.choices else ""
-        if not text:
-            raise LLMError("empty answer from model")
-        return text, usage
+        messages = [
+            {"role": "system", "content": ANSWER_SYSTEM},
+            {"role": "user", "content": content},
+        ]
+        spent = Usage()
+
+        def attempt(model: str) -> tuple[str, Usage]:
+            raw, usage = self._complete(model, messages)
+            spent.add(usage)
+            text = (raw.choices[0].message.content or "").strip() if raw.choices else ""
+            if not text:
+                raise LLMOutputError(f"{model}: empty answer from model")
+            return text, spent
+
+        return self._with_failover(attempt)
+
+
+def _model_chain(settings: Settings, provider: Provider) -> list[str]:
+    primary = settings.llm_model or provider.default_model
+    if settings.llm_fallback_models is None:
+        backups: list[str] = list(provider.default_fallbacks)
+    else:
+        backups = [m.strip() for m in settings.llm_fallback_models.split(",") if m.strip()]
+    chain: list[str] = []
+    for m in [primary, *backups]:
+        if m not in chain:
+            chain.append(m)
+    return chain
 
 
 def _extract_json(text: str) -> str:

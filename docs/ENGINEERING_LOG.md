@@ -182,6 +182,18 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** `test_calls_are_refused_once_budget_is_spent` (the second request never reaches the fake client), `test_cost_estimate_uses_cached_price`, provider request-shape tests, and `querycraft ask` without a key exiting with "GEMINI_API_KEY is not set" before any request.
 - **Interview angle:** "Program to an interface, not a vendor: switching provider became a config change. And a cost cap belongs in the client, checked before the call, not on a dashboard after the bill."
 
+### 27. Surviving an LLM outage: primary + backup model with failover
+- **Requirement:** a default model, and a second one that answers automatically if the first is down. One OpenRouter key reaches both.
+- **Design:** the client holds an ordered model chain: primary `openai/gpt-5.6-luna`, backup `deepseek/deepseek-v4.1-flash`, from **different vendors**, so one company's outage can't take both down.
+  - **Fails over on:** timeout or connection error, 429, any 5xx (OpenRouter returns 502/503 when no host can serve a model), 404 (model retired or renamed), and schema-invalid output after one retry on the same model.
+  - **Does not fail over on:** refusal, truncated output, 401/402 (bad key or no credit), or the budget guard. Retrying on another model wouldn't fix those, and would hide the real problem or waste money.
+  - **Circuit breaker (minimal):** a model that failed as unavailable is skipped for `LLM_COOLDOWN_S` (60 s), so later questions don't each wait on a dead endpoint first.
+  - **Fast failover:** the SDK's own retries are reduced to 1 (`LLM_MAX_RETRIES`). With the default 2 retries and a 60 s timeout, a hung primary could block for minutes before the backup is tried.
+- **Cost accounting:** OpenRouter returns the billed cost per call (`usage.cost`), and the ledger uses it, so it matches the bill. Calls to a failed model still count toward spend. For an unknown model with no reported cost, a deliberately high price is used, so the ledger never under-counts.
+- **Observability:** each failover logs `llm failover {failed, next, error}`, and the result's `usage.models` (shown in `querycraft ask` output and `--json`) says which model actually answered.
+- **Verified by:** a parametrized test that fails over on 429 / 500 / 503 / 404 / connection error, plus tests for bad output → backup, auth error → no failover, both down → `LLMUnavailableError`, and a cooldown test with an injected clock (primary, backup, backup during cooldown, primary again after it).
+- **Interview angle:** "Fail over only on errors another model can fix, and put the backup at a different vendor. Add a cooldown so you stop paying latency to a dead endpoint, and make the clock injectable so the circuit breaker is unit-testable."
+
 ---
 
 ## Template for new entries

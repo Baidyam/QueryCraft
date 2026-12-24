@@ -32,9 +32,17 @@ class Settings(BaseSettings):
     query_max_cost: float = Field(default=1_000_000, gt=0)
 
     # LLM: any provider with an OpenAI-compatible chat API (see querycraft.llm).
-    llm_provider: Literal["gemini", "openai", "mistral", "ollama"] = "gemini"
-    # None = the provider's default model from llm.PROVIDERS.
+    llm_provider: Literal["openrouter", "gemini", "openai", "mistral", "ollama"] = "openrouter"
+    # Primary model. None = the provider's default from llm.PROVIDERS.
     llm_model: str | None = None
+    # Comma-separated backup models, tried in order when the primary is down
+    # (connection error, 429, 5xx, model not found) or returns unusable output.
+    # None = the provider's default backup; "" = no backup.
+    llm_fallback_models: str | None = None
+    # After a model fails as unavailable, skip it for this many seconds.
+    llm_cooldown_s: float = Field(default=60.0, ge=0)
+    # SDK retries per model before falling back (low, so failover is fast).
+    llm_max_retries: int = Field(default=1, ge=0, le=5)
     # Override the provider's endpoint (for example a proxy or a remote Ollama).
     llm_base_url: str | None = None
     # Optional; only sent to models that support it (OpenAI/Gemini reasoning models).
@@ -42,6 +50,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(default=4_000, gt=0, le=64_000)
     llm_timeout_s: float = Field(default=60.0, gt=0)
     # One key per provider; only the active provider's key is used.
+    openrouter_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     mistral_api_key: SecretStr | None = None
@@ -59,6 +68,7 @@ class Settings(BaseSettings):
 
     def api_key_for(self, provider: str) -> str | None:
         key: SecretStr | None = {
+            "openrouter": self.openrouter_api_key,
             "gemini": self.gemini_api_key,
             "openai": self.openai_api_key,
             "mistral": self.mistral_api_key,

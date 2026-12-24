@@ -104,8 +104,9 @@ The model sees only what it needs. Less irrelevant schema means fewer mistakes a
 - **Prompt layout for caching:** a stable prefix (instructions + schema + glossary), then the per-request examples and question. The prefix is cached (§ 4.3).
 
 ### 4.3 LLM gateway: Phase B
-- **Provider-neutral:** one client (`OpenAICompatibleClient`, official `openai` SDK) speaks the chat-completions protocol that OpenAI, Google Gemini, Mistral and Ollama all expose. Provider, model and base URL are configuration (`LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`). Default: Gemini Flash on the free tier; the cheap paid options are `gpt-5.4-nano` and `mistral-small-latest`; Ollama runs locally at $0. Phase C evals compare them on accuracy and cost before a default is fixed.
-- **Budget guard:** every call is priced from a price table (or `LLM_PRICE_*` overrides; an unknown model without prices is a config error) and recorded in a spend ledger. When the total reaches `LLM_BUDGET_USD` the client refuses to send further requests. The CLI keeps the ledger in a local JSON file; the service will keep it in the app database so all replicas share one budget.
+- **Provider-neutral:** one client (`OpenAICompatibleClient`, official `openai` SDK) speaks the chat-completions protocol that OpenAI, Google Gemini, Mistral and Ollama all expose. Provider, model and base URL are configuration (`LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`). Default: OpenRouter (one key, hundreds of models) with primary `openai/gpt-5.6-luna` and backup `deepseek/deepseek-v4.1-flash`; Gemini, OpenAI, Mistral and local Ollama are alternatives. Phase C evals compare models on accuracy and cost before the defaults are fixed.
+- **Failover:** an ordered model list. On unavailability (timeout, connection error, 429, 5xx, 404 model gone) or schema-invalid output after one retry, the next model answers. An unavailable model is skipped for `LLM_COOLDOWN_S` (a minimal circuit breaker), and SDK retries are kept low (`LLM_MAX_RETRIES=1`) so failover takes seconds, not minutes. Refusals, truncation, auth/credit errors and the budget guard don't fail over, because a second model wouldn't fix them. Primary and backup come from different vendors. OpenRouter also routes each model across several hosting providers, which is a layer below ours.
+- **Budget guard:** every call is priced: OpenRouter reports the billed cost per call (`usage.cost`); otherwise a price table or `LLM_PRICE_*` overrides (an unknown model without prices is a config error) and recorded in a spend ledger. When the total reaches `LLM_BUDGET_USD` the client refuses to send further requests. The CLI keeps the ledger in a local JSON file; the service will keep it in the app database so all replicas share one budget.
 - **Structured outputs** (`response_format: json_schema`, strict) so the response is parseable:
   `{intent: "answer"|"clarify"|"refuse", sql: string|null, clarifying_question: string|null, assumptions: string[], terms_used: string[]}`.
   Schema enforcement varies by provider, so the reply is always re-validated with pydantic (fenced JSON tolerated) and retried once if it doesn't match.
@@ -228,7 +229,7 @@ Rough, to be replaced by measured numbers from Phase C. Example: `gpt-5.4-nano` 
 | Explanation call (short) | ~800 in / 100 out | ~$0.0003 |
 | **Total** | | **≈ $0.0013** |
 
-So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid model, including repairs, and Gemini's free tier costs $0 within its rate limits. The 15-question eval costs about 2 cents per run.
+So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid model, including repairs. The default `openai/gpt-5.6-luna` on OpenRouter is priced like `gpt-5.4-nano` ($0.20 / $1.20); its reasoning tokens bill as output, so measured cost may run higher (Phase C will measure it). The 15-question eval costs about 2 cents per run.
 
 ---
 
@@ -256,3 +257,4 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 6 | Model and effort as configuration, chosen by eval | data-driven cost/quality trade-off | hardcoding one model |
 | 7 | uv + lockfile, non-root container | reproducible, secure builds | unpinned requirements.txt |
 | 8 | One OpenAI-compatible client for all providers, plus a hard $ budget | cheapest provider wins on eval; spend can't run away; no vendor lock-in | one vendor SDK per provider, or no spend control |
+| 9 | Client-side failover across two vendors' models, with cooldown | an outage or bad output degrades to the backup, not to an error; behaviour is testable and logged | relying only on the gateway's routing |

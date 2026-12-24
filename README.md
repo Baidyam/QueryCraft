@@ -22,7 +22,7 @@ src/querycraft/
   db.py              run_readonly_query: guard + cost gate (EXPLAIN) + READ ONLY txn + timeout + row cap
   catalog.py         schema description for the model, read from pg_catalog
   prompts.py         cache-friendly prompt: stable prefix (instructions, schema, glossary, examples) + question
-  llm.py             provider-neutral LLM client (Gemini/OpenAI/Mistral/Ollama): structured output, retries, cost + $ budget cap
+  llm.py             provider-neutral LLM client (OpenRouter/Gemini/OpenAI/Mistral/Ollama): primary + backup model failover, structured output, $ budget cap
   pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer
   loader.py          atomic, validated CSV -> Postgres loader
   eval_set.py        eval set schema + validation
@@ -73,13 +73,21 @@ make check-gold    # every gold SQL runs as the read-only role
 
 ### Ask questions
 
-QueryCraft talks to any OpenAI-compatible API. The default is Google Gemini's free tier:
+QueryCraft talks to any OpenAI-compatible API. The default is **OpenRouter**: one key, any model.
 
-1. Create a free key at https://aistudio.google.com/apikey
-2. Put it in `.env` (git-ignored): `GEMINI_API_KEY=...`
+1. Create a key at https://openrouter.ai/keys. Add a few dollars of credit, and set a credit limit on the key as a second safety net.
+2. Put it in `.env` (git-ignored): `OPENROUTER_API_KEY=...`
 
-Other providers: set `LLM_PROVIDER=openai` / `mistral` with `OPENAI_API_KEY` / `MISTRAL_API_KEY`,
-or `LLM_PROVIDER=ollama` to run a local model for $0 with no key.
+| Role | Model | Price per 1M tokens (in / out) |
+|---|---|---|
+| Primary | `openai/gpt-5.6-luna` | $0.20 / $1.20 |
+| Backup, used if the primary is down | `deepseek/deepseek-v4.1-flash` | $0.13 / $0.59 |
+
+The two come from different companies, so one vendor's outage can't take both down. If the primary
+times out, is rate-limited (429), returns a 5xx, no longer exists (404) or returns unusable output,
+the backup answers instead, and the failed model is skipped for `LLM_COOLDOWN_S` (60 s). Change them with
+`LLM_MODEL` and `LLM_FALLBACK_MODELS` (comma-separated). Other providers: `LLM_PROVIDER=gemini` /
+`openai` / `mistral` with their own key, or `ollama` for a local model at $0.
 
 Then:
 
@@ -92,9 +100,8 @@ uv run querycraft schema                                   # what the model is t
 
 **Spending cap:** every call is priced and added to `.querycraft/spend.json`. Once the total
 reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is sent (exit code 3).
-A typical question costs about $0.001–0.002 on the paid cheap models, and $0 on Gemini's free tier
-(the ledger still counts list price, so it over-estimates, which is the safe direction).
-Note: Google may use free-tier prompts to improve its products; the data here is a public dataset.
+On OpenRouter the ledger records the cost OpenRouter reports for each call, so it matches your bill.
+A typical question costs about $0.001–0.002.
 
 `make help` lists all commands. The loader can also run as a container:
 `docker compose --profile tools run --rm loader`.

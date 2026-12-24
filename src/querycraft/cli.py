@@ -116,7 +116,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         print("\nAssumptions:\n" + "\n".join(f"  - {a}" for a in result.assumptions))
     u = result.usage
     print(
-        f"\n{u.calls} LLM call(s), {result.repairs} repair(s), "
+        f"\n{u.calls} LLM call(s) via {', '.join(u.models) or 'n/a'}, "
+        f"{result.repairs} repair(s), "
         f"tokens in/cached/out {u.input_tokens}/{u.cache_read_tokens}/{u.output_tokens}, "
         f"~${u.cost_usd:.4f}, {result.timings_ms.get('total', 0) / 1000:.1f}s"
     )
