@@ -6,6 +6,12 @@ Natural-language analytics over the Olist Brazilian e-commerce dataset
 (~100k orders, 9 tables, 1.5M rows), with a custom evaluation set and layered
 safety controls so model-generated SQL can never damage or overload the database.
 
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md): end-to-end production design, request flow, SLOs, build plan
+- [Data model](docs/data-model.md): table relationship diagram and the join traps it explains
+- [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
+
 ## Project layout
 
 ```
@@ -65,6 +71,20 @@ make check-gold    # every gold SQL runs as the read-only role
 
 If you change files in `sql/` after the first start, run `make reset-db`
 (the init scripts only run on an empty volume).
+
+### Troubleshooting: Docker Desktop won't open (macOS)
+
+If `docker info` returns `500 Internal Server Error` or the app won't open, the
+background service is usually stuck with a dead Linux VM. Force-quit everything,
+then relaunch:
+
+```bash
+osascript -e 'quit app "Docker"'; sleep 3
+pkill -f "Docker Desktop"; pkill -f com.docker.backend; pkill -f com.docker.build
+open -a Docker   # wait about 30 s, then: docker info
+```
+
+If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to factory defaults".
 
 ## Development
 
