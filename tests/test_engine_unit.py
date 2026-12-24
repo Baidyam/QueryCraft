@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from querycraft.catalog import Column, ForeignKey, SchemaCatalog, Table
-from querycraft.config import Settings
+from querycraft.config import ConfigError, Settings
 from querycraft.llm import (
-    FALLBACK_BETA,
+    PROVIDERS,
     SQL_DRAFT_SCHEMA,
-    ClaudeClient,
+    BudgetExceededError,
     Conversation,
     LLMError,
     LLMRefusalError,
+    OpenAICompatibleClient,
+    SpendLedger,
+    Usage,
+    price_for,
     usage_from_response,
 )
 from querycraft.prompts import PromptBuilder
 from querycraft.semantic import load_examples, load_glossary
 from querycraft.sql_guard import UnsafeSQLError, validate_readonly_sql
 from tests.conftest import GLOSSARY_PATH, ROOT
-from tests.fakes import FakeAnthropic, response
+from tests.fakes import FakeOpenAI, response
 
 EXAMPLES_PATH = ROOT / "semantic" / "examples.jsonl"
 GOOD = {
@@ -47,8 +53,28 @@ def _builder() -> PromptBuilder:
     return PromptBuilder(_catalog(), load_glossary(GLOSSARY_PATH), load_examples(EXAMPLES_PATH))
 
 
+@pytest.fixture(autouse=True)
+def _isolated_spend_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Never touch the real ledger, and never pick up real provider env vars.
+    monkeypatch.setenv("LLM_SPEND_FILE", str(tmp_path / "spend.json"))
+    for var in (
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM_BASE_URL",
+        "LLM_REASONING_EFFORT",
+        "LLM_PRICE_INPUT",
+        "LLM_PRICE_OUTPUT",
+        "LLM_BUDGET_USD",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _settings(**kw: object) -> Settings:
     return Settings(_env_file=None, **kw)  # type: ignore[call-arg]
+
+
+def _client(fake: FakeOpenAI, **kw: object) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient(_settings(**kw), client=fake)
 
 
 # ----------------------------------------------------------------- catalog / prompts
@@ -129,73 +155,133 @@ def test_allowlist_rejects_other_tables(sql: str, reason: str) -> None:
         validate_readonly_sql(sql, allowed_tables=ALLOWED)
 
 
-# ----------------------------------------------------------------- Claude client
+# ----------------------------------------------------------------- LLM client
 def test_draft_schema_is_strict() -> None:
     assert SQL_DRAFT_SCHEMA["additionalProperties"] is False
     assert set(SQL_DRAFT_SCHEMA["required"]) == set(SQL_DRAFT_SCHEMA["properties"])
-    assert "nullable" not in str(SQL_DRAFT_SCHEMA)
+    assert "title" not in SQL_DRAFT_SCHEMA and "title" not in str(SQL_DRAFT_SCHEMA["properties"])
 
 
-def test_request_uses_cache_structured_output_and_fallbacks() -> None:
-    fake = FakeAnthropic([response(payload=GOOD)])
-    client = ClaudeClient(_settings(), client=fake)
+def test_request_shape_defaults_to_gemini() -> None:
+    fake = FakeOpenAI([response(payload=GOOD)])
+    client = _client(fake)
     gen = client.generate(Conversation("PREFIX", [{"role": "user", "content": "q"}]))
 
     call = fake.calls[0]
-    assert call["endpoint"] == "beta"
-    assert call["betas"] == [FALLBACK_BETA] and call["fallbacks"] == "default"
-    assert call["model"] == "claude-opus-5-6"
-    assert call["system"] == [
-        {"type": "text", "text": "PREFIX", "cache_control": {"type": "ephemeral"}}
-    ]
-    assert call["output_config"]["effort"] == "medium"
-    assert call["output_config"]["format"]["type"] == "json_schema"
+    assert call["model"] == PROVIDERS["gemini"].default_model
+    assert call["messages"][0] == {"role": "system", "content": "PREFIX"}
+    assert call["messages"][1] == {"role": "user", "content": "q"}
+    rf = call["response_format"]
+    assert rf["type"] == "json_schema" and rf["json_schema"]["strict"] is True
+    assert call["max_tokens"] == 4000
+    assert "reasoning_effort" not in call and "temperature" not in call
     assert gen.draft.sql == "SELECT 1"
+    assert (
+        gen.assistant_content == '{"intent": "answer", "sql": "SELECT 1", '
+        '"clarifying_question": null, "assumptions": [], "terms_used": []}'
+    )
     assert gen.usage.cache_read_tokens == 2500
 
 
-def test_fallbacks_can_be_disabled() -> None:
-    fake = FakeAnthropic([response(payload=GOOD)])
-    ClaudeClient(_settings(llm_fallbacks=False), client=fake).generate(Conversation("P", []))
-    assert fake.calls[0]["endpoint"] == "messages"
-    assert "fallbacks" not in fake.calls[0]
+def test_openai_uses_max_completion_tokens_and_effort() -> None:
+    fake = FakeOpenAI([response(payload=GOOD)])
+    _client(fake, llm_provider="openai", llm_reasoning_effort="minimal").generate(
+        Conversation("P", [])
+    )
+    call = fake.calls[0]
+    assert call["model"] == "gpt-5.4-nano"
+    assert call["max_completion_tokens"] == 4000 and "max_tokens" not in call
+    assert call["reasoning_effort"] == "minimal"
 
 
-def test_schema_enforcement_failure_is_retried_once() -> None:
-    fake = FakeAnthropic([response("schema_enforcement_failed", text=""), response(payload=GOOD)])
-    gen = ClaudeClient(_settings(), client=fake).generate(Conversation("P", []))
-    assert len(fake.calls) == 2
-    assert gen.usage.calls == 2
+def test_missing_api_key_is_a_config_error() -> None:
+    with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+        OpenAICompatibleClient(_settings(gemini_api_key=None))
 
 
-def test_invalid_json_twice_raises() -> None:
-    fake = FakeAnthropic([response(text="not json"), response(text="{}")])
+def test_ollama_needs_no_key_and_is_free() -> None:
+    client = OpenAICompatibleClient(_settings(llm_provider="ollama"))
+    assert client.prices == (0.0, 0.0, 0.0)
+
+
+def test_unknown_model_requires_explicit_prices() -> None:
+    with pytest.raises(ConfigError, match="LLM_PRICE_INPUT"):
+        price_for(_settings(llm_model="some-new-model"), "some-new-model")
+    s = _settings(llm_model="x", llm_price_input=1.0, llm_price_output=2.0)
+    assert price_for(s, "x") == (1.0, 2.0, 1.0)
+
+
+def test_fenced_json_is_accepted() -> None:
+    import json
+
+    fake = FakeOpenAI([response(text="```json\n" + json.dumps(GOOD) + "\n```")])
+    assert _client(fake).generate(Conversation("P", [])).draft.sql == "SELECT 1"
+
+
+def test_invalid_output_is_retried_once() -> None:
+    fake = FakeOpenAI([response(text="not json"), response(payload=GOOD)])
+    gen = _client(fake).generate(Conversation("P", []))
+    assert len(fake.calls) == 2 and gen.usage.calls == 2
+
+
+def test_invalid_output_twice_raises() -> None:
+    fake = FakeOpenAI([response(text="not json"), response(text="{}")])
     with pytest.raises(LLMError, match="invalid structured output"):
-        ClaudeClient(_settings(), client=fake).generate(Conversation("P", []))
+        _client(fake).generate(Conversation("P", []))
 
 
 def test_refusal_raises_refusal_error() -> None:
-    fake = FakeAnthropic([response("refusal", text="", category="cyber")])
-    with pytest.raises(LLMRefusalError, match="cyber"):
-        ClaudeClient(_settings(), client=fake).generate(Conversation("P", []))
+    fake = FakeOpenAI([response(text="", refusal="I can't help with that")])
+    with pytest.raises(LLMRefusalError, match="can't help"):
+        _client(fake).generate(Conversation("P", []))
 
 
-def test_max_tokens_is_not_parsed() -> None:
-    fake = FakeAnthropic([response("max_tokens", text='{"intent": "ans')])
-    with pytest.raises(LLMError, match="max_tokens"):
-        ClaudeClient(_settings(), client=fake).generate(Conversation("P", []))
+def test_truncated_output_is_not_parsed() -> None:
+    fake = FakeOpenAI([response("length", text='{"intent": "ans')])
+    with pytest.raises(LLMError, match="LLM_MAX_TOKENS"):
+        _client(fake).generate(Conversation("P", []))
 
 
-def test_explain_returns_text() -> None:
-    fake = FakeAnthropic([response(text="  Revenue was 13.6M BRL.  ")])
-    text, _usage = ClaudeClient(_settings(), client=fake).explain(
-        "q", "SELECT 1", ["revenue"], [(13_591_643.7,)], False
-    )
+def test_explain_returns_text_without_schema() -> None:
+    fake = FakeOpenAI([response(text="  Revenue was 13.6M BRL.  ")])
+    text, _usage = _client(fake).explain("q", "SELECT 1", ["revenue"], [(13_591_643.7,)], False)
     assert text == "Revenue was 13.6M BRL."
-    assert fake.calls[0]["output_config"] == {"effort": "low"}
+    assert "response_format" not in fake.calls[0]
 
 
-def test_cost_estimate_uses_cache_prices() -> None:
-    u = usage_from_response("claude-opus-5-6", response(), latency_ms=10)
-    # 100 in * $4 + 50 out * $20 + 2500 cached * $0.20, per million
-    assert u.cost_usd == pytest.approx((100 * 4 + 50 * 20 + 2500 * 0.20) / 1e6)
+def test_cost_estimate_uses_cached_price() -> None:
+    prices = (0.20, 1.25, 0.02)
+    u = usage_from_response(prices, response(), latency_ms=10)
+    # 500 uncached in * 0.20 + 2500 cached * 0.02 + 50 out * 1.25, per million
+    assert u.cost_usd == pytest.approx((500 * 0.20 + 2500 * 0.02 + 50 * 1.25) / 1e6)
+
+
+# ----------------------------------------------------------------- budget guard
+def test_ledger_records_and_accumulates(tmp_path: Path) -> None:
+    ledger = SpendLedger(tmp_path / "s.json", budget_usd=1.0)
+    assert ledger.total() == 0.0
+    ledger.record("m", Usage(calls=1, cost_usd=0.25))
+    ledger.record("m", Usage(calls=1, cost_usd=0.25))
+    assert ledger.total() == pytest.approx(0.5)
+    ledger.check()  # still under budget
+
+
+def test_calls_are_refused_once_budget_is_spent(tmp_path: Path) -> None:
+    fake = FakeOpenAI([response(payload=GOOD), response(payload=GOOD)])
+    client = _client(fake, llm_spend_file=str(tmp_path / "s.json"), llm_budget_usd=0.000001)
+    client.generate(Conversation("P", []))  # first call allowed, pushes spend over
+    with pytest.raises(BudgetExceededError, match="budget reached"):
+        client.generate(Conversation("P", []))
+    assert len(fake.calls) == 1  # the second request never left the process
+
+
+def test_api_errors_are_mapped() -> None:
+    import httpx2 as httpx
+    import openai
+
+    req = httpx.Request("POST", "https://x")
+    err = openai.RateLimitError("slow down", response=httpx.Response(429, request=req), body=None)
+    from querycraft.llm import LLMUnavailableError
+
+    with pytest.raises(LLMUnavailableError):
+        _client(FakeOpenAI([err])).generate(Conversation("P", []))

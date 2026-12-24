@@ -35,7 +35,7 @@ class ScriptedGenerator:
     def generate(self, conv: Conversation) -> Generation:
         self.seen.append(list(conv.messages))
         d = self.drafts.pop(0)
-        return Generation(d, [{"type": "text", "text": d.model_dump_json()}], Usage(calls=1))
+        return Generation(d, d.model_dump_json(), Usage(calls=1))
 
     def explain(
         self,
@@ -49,39 +49,38 @@ class ScriptedGenerator:
 
 
 def response(
-    stop_reason: str = "end_turn",
+    finish_reason: str = "stop",
     payload: dict[str, Any] | None = None,
     text: str | None = None,
-    category: str | None = None,
+    refusal: str | None = None,
+    prompt_tokens: int = 3000,
+    completion_tokens: int = 50,
+    cached_tokens: int = 2500,
 ) -> SimpleNamespace:
+    """A chat.completions response shaped like the openai SDK's."""
     body = text if text is not None else json.dumps(payload or {})
+    message = SimpleNamespace(role="assistant", content=body, refusal=refusal)
     return SimpleNamespace(
-        stop_reason=stop_reason,
-        model="claude-opus-5-6",
-        content=[SimpleNamespace(type="text", text=body)],
+        choices=[SimpleNamespace(index=0, finish_reason=finish_reason, message=message)],
         usage=SimpleNamespace(
-            input_tokens=100,
-            output_tokens=50,
-            cache_read_input_tokens=2500,
-            cache_creation_input_tokens=0,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
         ),
-        stop_details=SimpleNamespace(category=category) if category else None,
     )
 
 
-class FakeAnthropic:
-    """Mimics the parts of anthropic.Anthropic that ClaudeClient uses."""
+class FakeOpenAI:
+    """Mimics the part of openai.OpenAI that OpenAICompatibleClient uses."""
 
-    def __init__(self, responses: list[SimpleNamespace]) -> None:
+    def __init__(self, responses: list[Any]) -> None:
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
-        self.messages = SimpleNamespace(create=self._create)
-        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create_beta))
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
-    def _create(self, **kwargs: Any) -> SimpleNamespace:
-        self.calls.append({"endpoint": "messages", **kwargs})
-        return self.responses.pop(0)
-
-    def _create_beta(self, **kwargs: Any) -> SimpleNamespace:
-        self.calls.append({"endpoint": "beta", **kwargs})
-        return self.responses.pop(0)
+    def _create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r

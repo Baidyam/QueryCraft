@@ -211,12 +211,12 @@ def build_engine(
     glossary_path: str = "semantic/glossary.yaml",
     examples_path: str = "semantic/examples.jsonl",
 ) -> QueryEngine:
-    """Wire the production engine: schema from the live DB, Claude as generator."""
+    """Wire the production engine: schema from the live DB, configured LLM as generator."""
     from pathlib import Path
 
     from querycraft.catalog import load_catalog
     from querycraft.db import connect
-    from querycraft.llm import ClaudeClient
+    from querycraft.llm import OpenAICompatibleClient
     from querycraft.semantic import load_examples, load_glossary
 
     reader_url = settings.require_reader_url()
@@ -230,6 +230,6 @@ def build_engine(
     return QueryEngine(
         settings,
         prompts,
-        generator or ClaudeClient(settings),
+        generator or OpenAICompatibleClient(settings),
         connect=lambda: connect(reader_url),
     )

@@ -4,7 +4,7 @@ Commands
   load            load the Olist CSVs into Postgres (admin connection)
   check-gold      run every gold SQL through the guard as the read-only role
   validate-eval   validate the eval set, glossary and examples (no database needed)
-  ask             answer a natural-language question (needs Claude credentials)
+  ask             answer a natural-language question (needs an LLM API key, see .env.example)
   schema          print the schema description the model sees
 
 Exit codes: 0 success, 1 check failed, 2 configuration or input error.
@@ -184,12 +184,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.error(str(e))
         return 2
     except Exception as e:
-        import anthropic
+        from querycraft.llm import BudgetExceededError, LLMError
 
-        if isinstance(e, anthropic.AnthropicError):
+        if isinstance(e, BudgetExceededError):
+            log.error(str(e))
+            return 3
+        if isinstance(e, LLMError):
+            log.error("LLM call failed: %s", e)
+            return 1
+        import openai
+
+        if isinstance(e, openai.AuthenticationError | openai.PermissionDeniedError):
             log.error(
-                "Claude credentials missing or invalid: run `ant auth login` "
-                "or set ANTHROPIC_API_KEY (%s)",
+                "LLM API key missing or invalid for provider '%s': check %s_API_KEY in .env (%s)",
+                settings.llm_provider,
+                settings.llm_provider.upper(),
                 e,
             )
             return 2

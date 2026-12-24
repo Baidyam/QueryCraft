@@ -31,17 +31,39 @@ class Settings(BaseSettings):
     # costs ~27k; accidental cross joins cost 1e8+ (see docs/ENGINEERING_LOG.md).
     query_max_cost: float = Field(default=1_000_000, gt=0)
 
-    # LLM (Claude). Credentials are resolved by the Anthropic SDK itself:
-    # ANTHROPIC_API_KEY, or a profile from `ant auth login`.
-    llm_model: str = "claude-opus-5-6"
-    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
-    llm_answer_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
-    llm_max_tokens: int = Field(default=16_000, gt=0, le=128_000)
-    llm_timeout_s: float = Field(default=120.0, gt=0)
-    # Server-side fallback model if the primary model declines a request.
-    llm_fallbacks: bool = True
+    # LLM: any provider with an OpenAI-compatible chat API (see querycraft.llm).
+    llm_provider: Literal["gemini", "openai", "mistral", "ollama"] = "gemini"
+    # None = the provider's default model from llm.PROVIDERS.
+    llm_model: str | None = None
+    # Override the provider's endpoint (for example a proxy or a remote Ollama).
+    llm_base_url: str | None = None
+    # Optional; only sent to models that support it (OpenAI/Gemini reasoning models).
+    llm_reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
+    llm_max_tokens: int = Field(default=4_000, gt=0, le=64_000)
+    llm_timeout_s: float = Field(default=60.0, gt=0)
+    # One key per provider; only the active provider's key is used.
+    gemini_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    mistral_api_key: SecretStr | None = None
+
+    # Spending guard: refuse new LLM calls once the recorded spend reaches this.
+    # Also set a hard limit in the provider's billing console; this is a second layer.
+    llm_budget_usd: float = Field(default=5.0, ge=0)
+    llm_spend_file: str = ".querycraft/spend.json"
+    # Override the price table (USD per million tokens) for models it doesn't know.
+    llm_price_input: float | None = Field(default=None, ge=0)
+    llm_price_output: float | None = Field(default=None, ge=0)
+
     # How many times a failed or rejected SQL draft is sent back for repair.
     max_repairs: int = Field(default=2, ge=0, le=5)
+
+    def api_key_for(self, provider: str) -> str | None:
+        key: SecretStr | None = {
+            "gemini": self.gemini_api_key,
+            "openai": self.openai_api_key,
+            "mistral": self.mistral_api_key,
+        }.get(provider)
+        return key.get_secret_value() if key else None
 
     def require_admin_url(self) -> str:
         if self.admin_database_url is None:

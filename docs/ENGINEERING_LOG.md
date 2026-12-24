@@ -157,7 +157,7 @@ Everything that had only been tested against the temporary Postgres was re-run o
 
 ### 23. Prompt caching has a minimum prefix size
 - **Symptom (risk):** a cache marker on a prefix that's too short is silently ignored: no error, just `cache_read_input_tokens = 0` and full price on every call.
-- **Check:** the stable prefix (instructions + schema + glossary + examples) is about 2,600 tokens. The minimum for Claude Opus 5.6 is 512 tokens (older models: 1,024–4,096), so it caches.
+- **Check:** the stable prefix (instructions + schema + glossary + examples) is about 2,600 tokens. Automatic prefix caching on OpenAI starts at 1,024 tokens, and Gemini's implicit caching has a similar minimum, so it qualifies. (Originally checked against Claude's explicit cache markers; still true after the provider switch in entry 26.)
 - **Design:** the prefix is byte-for-byte deterministic (sorted tables, no timestamps), and the question goes only in the user message (`test_stable_prefix_is_deterministic_and_has_no_question`). Cache-read tokens are logged on every call.
 - **Interview angle:** "Caching is a prefix match. I keep the prefix deterministic, put volatile input last, and monitor cache-read tokens, because a cache miss is silent."
 
@@ -171,6 +171,16 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Decision:** default `QUERY_MAX_COST = 1,000,000`: 37x headroom over the heaviest legitimate query, and more than 100x below the cheapest runaway.
 - **Side finding:** a cost test failed on the 400-order CI sample because a cross join over tiny tables really is cheap. Planner costs scale with data, so thresholds must be tested at the data size they're meant for.
 - **Interview angle:** "I set limits from measured distributions of good and bad cases, and I remember that cost estimates depend on data volume."
+
+### 26. Switching LLM provider for cost, and capping spend
+- **Symptom (constraint):** the project has a hard $5 LLM budget and should not depend on one vendor. The first client was written against one vendor's SDK and pricing.
+- **Root cause:** provider-specific code (SDK, request fields, stop reasons) had leaked into the client, so changing vendor meant rewriting it.
+- **Fix:** `OpenAICompatibleClient` uses the OpenAI chat-completions protocol, which Gemini, Mistral and Ollama also accept. Provider presets hold the base URL, default model and one real difference: OpenAI wants `max_completion_tokens`, the others `max_tokens`. Pipeline, prompts and pipeline tests didn't change, because they depend only on the `SqlGenerator` protocol.
+- **Budget guard:** `SpendLedger` prices each call (cached tokens at the cached rate) and writes the running total atomically (temp file + rename). `check()` runs **before** each request, so once the cap is hit nothing more is sent. A model with no known price is a config error, because a guard that can't price a call can't protect the budget.
+- **Bug caught by a test:** rounding each call's cost to 6 decimals dropped fractions of a micro-dollar (0.0002125 → 0.000212). Small per call, but a budget guard must never under-count, so costs are kept to 9 decimals.
+- **Robustness:** some providers enforce JSON schemas loosely or wrap JSON in ``` fences, so output is always re-validated with pydantic and retried once.
+- **Verified by:** `test_calls_are_refused_once_budget_is_spent` (the second request never reaches the fake client), `test_cost_estimate_uses_cached_price`, provider request-shape tests, and `querycraft ask` without a key exiting with "GEMINI_API_KEY is not set" before any request.
+- **Interview angle:** "Program to an interface, not a vendor: switching provider became a config change. And a cost cap belongs in the client, checked before the call, not on a dashboard after the bill."
 
 ---
 

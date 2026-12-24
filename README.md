@@ -22,7 +22,7 @@ src/querycraft/
   db.py              run_readonly_query: guard + cost gate (EXPLAIN) + READ ONLY txn + timeout + row cap
   catalog.py         schema description for the model, read from pg_catalog
   prompts.py         cache-friendly prompt: stable prefix (instructions, schema, glossary, examples) + question
-  llm.py             Claude client: structured output, prompt caching, refusal fallback, cost tracking
+  llm.py             provider-neutral LLM client (Gemini/OpenAI/Mistral/Ollama): structured output, retries, cost + $ budget cap
   pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer
   loader.py          atomic, validated CSV -> Postgres loader
   eval_set.py        eval set schema + validation
@@ -73,11 +73,13 @@ make check-gold    # every gold SQL runs as the read-only role
 
 ### Ask questions
 
-Connect Claude once (credentials are read by the Anthropic SDK, never stored in the repo):
+QueryCraft talks to any OpenAI-compatible API. The default is Google Gemini's free tier:
 
-```bash
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-```
+1. Create a free key at https://aistudio.google.com/apikey
+2. Put it in `.env` (git-ignored): `GEMINI_API_KEY=...`
+
+Other providers: set `LLM_PROVIDER=openai` / `mistral` with `OPENAI_API_KEY` / `MISTRAL_API_KEY`,
+or `LLM_PROVIDER=ollama` to run a local model for $0 with no key.
 
 Then:
 
@@ -88,9 +90,11 @@ uv run querycraft ask "Revenue by state in 2018" --json   # full result, tokens,
 uv run querycraft schema                                   # what the model is told about the DB
 ```
 
-Default model: `claude-opus-5-6` at `medium` effort (set `LLM_MODEL` / `LLM_EFFORT` in `.env`).
-Claude Opus 5.6 requires 30-day data retention at Anthropic; for zero data retention use
-`LLM_MODEL=claude-opus-5-5`.
+**Spending cap:** every call is priced and added to `.querycraft/spend.json`. Once the total
+reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is sent (exit code 3).
+A typical question costs about $0.001–0.002 on the paid cheap models, and $0 on Gemini's free tier
+(the ledger still counts list price, so it over-estimates, which is the safe direction).
+Note: Google may use free-tier prompts to improve its products; the data here is a public dataset.
 
 `make help` lists all commands. The loader can also run as a container:
 `docker compose --profile tools run --rm loader`.
@@ -143,7 +147,7 @@ is a small derived subset used only for automated tests.
 
 - [x] Phase 1: schema, loader, glossary, seed eval set
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
-- [x] Phase B: core engine: schema + glossary context, Claude SQL generation, cost gate, self-repair, `querycraft ask`
+- [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`
 - [ ] Phase C: eval harness: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model
