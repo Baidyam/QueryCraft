@@ -1,0 +1,151 @@
+# Engineering log: issues found and how we solved them
+
+A running record of every real problem hit while building QueryCraft: what went
+wrong, why, how it was fixed, and how the fix was proven. The newest entries go at
+the bottom of each phase. Each entry ends with an **interview angle**: the
+one-sentence lesson worth saying out loud.
+
+**Entry format:** Symptom, then Root cause, Fix, Verified by, Interview angle.
+
+---
+
+## Phase 1 → first push (2026-12-23)
+
+### 1. The dataset was about to be pushed to GitHub
+- **Symptom:** `.gitignore` had `data/*.csv`, but the CSVs live in `data/olist/`. `git add -A` would have committed 126 MB, including a 61 MB file (GitHub warns above 50 MB and rejects files above 100 MB).
+- **Root cause:** `data/*.csv` matches only files directly inside `data/`, not in subfolders.
+- **Fix:** ignore the whole folder (`data/`) and add `.DS_Store`, `.env`, caches and virtualenvs.
+- **Verified by:** `git status` before the first commit showed 11 source files and no CSVs.
+- **Interview angle:** "Before a first push I always check what's actually staged. A glob that misses a subfolder is an easy way to leak data or bloat the repo history forever."
+
+### 2. The README setup step could not work
+- **Symptom:** the README said `--data-dir data`, but the files are in `data/olist`, so the loader stopped with "Missing CSVs".
+- **Root cause:** the docs drifted from the real folder layout.
+- **Fix:** Phase A made `data/olist` the CLI default and rewrote the README around `make` targets, which CI exercises, so the commands can't silently rot.
+- **Interview angle:** "Docs that aren't executed drift. I prefer documented commands that CI also runs."
+
+### 3. Commit identity on a machine with no git config
+- **Symptom:** git had no `user.name` or `user.email`.
+- **Fix:** set them for this repo only, using GitHub's private noreply address (`<id>+<user>@users.noreply.github.com`) so a personal email never lands in public history.
+- **Interview angle:** "Commit metadata is public forever, so I use the noreply address."
+
+---
+
+## Phase A: production hardening (2026-12-24)
+
+### 4. The read-only role's safety settings could be switched off by the query itself
+- **Symptom:** the role had `default_transaction_read_only = on` and `statement_timeout = 15s`, but any session can run `SET statement_timeout = 0` and then a query that runs for hours.
+- **Root cause:** `ALTER ROLE … SET` defines *defaults*, not limits. Postgres lets a session change its own settings.
+- **Fix:** defense in depth, with three independent layers:
+  1. **Database:** `GRANT SELECT` only. This is the real lock: writes fail even with read-only mode off.
+  2. **SQL guard** (`sql_guard.py`, using sqlglot): exactly one statement, which must be a read query. Rejects `SET`, writes, DDL, data-modifying CTEs, `SELECT INTO` and `FOR UPDATE`.
+  3. **Execution wrapper** (`db.py`): every query runs inside `BEGIN READ ONLY` with `SET LOCAL statement_timeout`, through a server-side cursor with a row cap, and is always rolled back.
+- **Verified by:** integration test `test_timeout_enforced_even_if_session_disabled_it` runs `SET statement_timeout = 0`, then a heavy query, and asserts `QueryCanceled` after 200 ms.
+- **Interview angle:** "Role settings are defaults, not guarantees. I never rely on one layer: the database refuses writes, the app refuses anything but one SELECT, and every query gets its own timeout."
+
+### 5. Every user could create temporary tables
+- **Symptom:** the reader could run `CREATE TEMP TABLE junk AS SELECT generate_series(1, 1e9)` and fill the disk.
+- **Root cause:** Postgres grants `TEMPORARY` on every database to `PUBLIC` by default.
+- **Fix:** `REVOKE ALL ON DATABASE … FROM PUBLIC`, then grant `CONNECT` back to the reader only. Also added `CONNECTION LIMIT 20`.
+- **Verified by:** `test_reader_cannot_create_temp_tables` expects `InsufficientPrivilege`.
+- **Interview angle:** "Least privilege means removing defaults too, not just granting less. `PUBLIC` silently has TEMP."
+
+### 6. The password was hardcoded in a SQL file that's now public
+- **Symptom:** `CREATE ROLE … PASSWORD 'reader_pw'` was committed to GitHub.
+- **Root cause:** Postgres init `.sql` files can't read environment variables.
+- **Fix:** replaced it with `sql/02_readonly_role.sh`. The Docker entrypoint runs `.sh` files too, and the script passes `READER_PASSWORD` into psql as a variable (`:'reader_password'`), which psql quotes safely. Compose uses `${VAR:?message}`, so it refuses to start when a password is missing.
+- **Verified by:** ran the script against a real Postgres 16. `docker compose config` with no passwords fails with a clear message.
+- **Interview angle:** "Secrets come from the environment and fail closed: a missing secret is a startup error, not a default password."
+- **Note:** the old password is still in git history. It was only ever a local dev value, but the rule is to treat any committed secret as burned and rotate it.
+
+### 7. Postgres listened on every network interface
+- **Symptom:** `ports: "5432:5432"` exposes the database to the whole local network (coffee-shop Wi-Fi) with default credentials.
+- **Fix:** `127.0.0.1:5432:5432`.
+- **Interview angle:** "Bind to localhost by default and expose services on purpose."
+
+### 8. A single `execute()` call can run several statements
+- **Symptom:** `SELECT 1; SET statement_timeout = 0` is accepted by psycopg when no parameters are passed.
+- **Root cause:** without parameters, the simple query protocol allows several statements per call.
+- **Fix:** two layers. The guard counts parsed statements and requires exactly one. The query is also run as a **server-side cursor** (`DECLARE … CURSOR FOR <query>`), which Postgres only accepts for a single SELECT or VALUES, so the database enforces it too.
+- **Verified by:** `test_guard_blocks_chained_statements`, plus guard unit tests.
+- **Interview angle:** "I enforce the same rule in the app and in the database protocol, so a parser bug alone can't open the hole."
+
+### 9. A harmless-looking SELECT can still change state or stall
+- **Symptom:** `SELECT set_config('statement_timeout','0',false)`, `SELECT pg_sleep(600)`, `pg_read_file(...)` and `dblink(...)` are all syntactically "just a SELECT".
+- **Fix:** a function denylist in the guard. `SET LOCAL` on every query means even a sneaky session-level change can't carry into the next query.
+- **Interview angle:** "Read-only is about effects, not keywords. A SELECT can call functions with side effects."
+
+### 10. The loader warned instead of failing, and checked after committing
+- **Symptom:** a row-count mismatch printed `WARN` after `COMMIT`, so bad data was already live.
+- **Fix:** the count check moved *inside* the transaction and raises in strict mode, so Postgres rolls everything back and the previous data stays. Headers are validated before touching the database. `--no-strict` is the explicit escape hatch.
+- **Verified by:** `test_strict_count_mismatch_rolls_back` corrupts the manifest and asserts the old row count survives. A full load of 1,550,922 rows took 5.2 s.
+- **Interview angle:** "Validation belongs before the commit. A failed load should leave the system exactly as it was."
+
+### 11. Quirks in the raw CSVs
+- **Symptom:** the translation CSV starts with a UTF-8 byte-order mark (BOM). The products CSV misspells two columns (`product_name_lenght`).
+- **Fix:** header validation reads with `utf-8-sig` (which strips the BOM) and expects the real misspelled headers, mapping them to clean database column names (`CSV_TO_DB_COLUMN`).
+- **Interview angle:** "I validate against what the data actually is, not what I wish it were, and normalise at the boundary."
+
+### 12. CI can't use the real dataset
+- **Symptom:** CI has no Kaggle credentials, and 126 MB per run is wasteful.
+- **Fix:** `scripts/make_sample.py` builds a deterministic (seeded) 400-order sample that keeps every foreign key intact (customers, items, products, sellers, payments, reviews, and a few geolocation rows per zip), plus `manifest.json` with its row counts. The loader reads the manifest, so strict checks work on the sample too. Size: 380 KB.
+- **Interview angle:** "Test data has to keep referential integrity. Random row sampling breaks the foreign keys and gives you false failures."
+
+### 13. The eval set had no schema
+- **Symptom:** a typo in `difficulty`, a duplicate id, or a missing `gold_sql` would silently corrupt accuracy numbers.
+- **Fix:** pydantic models (`eval_set.py`, `semantic.py`) with rules such as "`gold_sql` is required if and only if `expected_behavior == answer`". Errors carry line numbers. This runs in CI and as a pre-commit hook.
+- **Interview angle:** "The eval set is code. It gets a schema, validation and CI like everything else."
+
+### 14. Unpinned dependencies
+- **Symptom:** `psycopg[binary]>=3.1` installs whatever is newest, so builds aren't reproducible.
+- **Fix:** `pyproject.toml` with version ranges plus a `uv.lock` lockfile. CI and the Dockerfile install with `--frozen`.
+- **Interview angle:** "Ranges for libraries, a lockfile for applications: same input, same build."
+
+### 15. A module named `logging.py` inside the package
+- **Symptom:** naming a module after a standard-library module invites import confusion.
+- **Fix:** renamed it to `querycraft/log.py`.
+
+### 16. Lint and type findings fixed along the way
+- mypy: sqlglot returns `exp.Query`, which isn't typed as `exp.Expression`, so the guard's return type was corrected.
+- ruff `S311` (`random` isn't cryptographic) was suppressed with a reason: it's used for sampling.
+- ruff `RUF043`: regex metacharacters in `pytest.raises(match=…)` are now escaped.
+
+### 17. Docker Desktop would not open
+- **Symptom:** every `docker` command returned `500 Internal Server Error`, and clicking the app did nothing.
+- **Root cause:** found in `~/Library/Containers/com.docker.docker/Data/log/host/com.docker.backend.log`. Docker's background service had been running since Dec 17, but its Linux VM was dead: endless `dialing 192.168.65.7:2376: no route to host`, and the VM console log stopped on Dec 17. Opening the app only re-focused the hung process.
+- **Fix:** force-quit every Docker process, then relaunch (see README → Troubleshooting).
+- **Workaround to keep testing:** ran a throwaway Postgres 16 from the `pgserver` pip package, ran the *real* init scripts against it, ran all 64 tests, then shut it down.
+- **Interview angle:** "When a tool hangs, read its logs before reinstalling. Here the log showed the VM was unreachable, which pointed straight to a stale backend."
+
+### 18. No PostgreSQL wheel for the newest Python
+- **Symptom:** `pip install pgserver` failed on Python 3.14 (no wheel yet).
+- **Fix:** used the system Python 3.9 in a separate scratch venv only to get the Postgres binaries. The project itself still runs on 3.14 locally and 3.12 in CI and Docker.
+- **Interview angle:** "Bleeding-edge interpreters lag on binary wheels. CI and production pin a mainstream version."
+
+### 19. Docker resources were named after the folder, not the project
+- **Symptom:** once Docker worked, the image and volume came out as `text2sql-ecommerce-loader` and `text2sql-ecommerce_pgdata`.
+- **Root cause:** Compose names a project after the directory unless told otherwise, so a clone into a different folder would create different volumes and silently "lose" the database.
+- **Fix:** added `name: querycraft` at the top of `docker-compose.yml`. Resources are now `querycraft_pgdata` and `querycraft-loader` wherever the repo is cloned.
+- **Verified by:** `docker volume ls` and `docker images` after a clean `down -v` / `up`.
+- **Interview angle:** "Infrastructure names shouldn't depend on where someone happened to clone the repo."
+
+### 20. End-to-end check on real Docker (after entry 17 was fixed)
+Everything that had only been tested against the temporary Postgres was re-run on the real stack:
+- `make up`: the official `postgres:16` container ran `01_schema.sql` and `02_readonly_role.sh` on first start and bound to `127.0.0.1:5432` only.
+- `make test-integration`: 13/13 passed against the container.
+- `make load`: 1,550,922 rows in 6.5 s with strict row counts. `make check-gold`: 14 ok, 1 skipped (clarify), 0 failed.
+- Loader image: built, loaded the full dataset from inside the compose network with JSON logs, and runs as `uid=10001(app)` (not root).
+- **Interview angle:** "A workaround isn't the finish line. Once the real environment was back, I re-ran everything on it before calling the work done."
+
+---
+
+## Template for new entries
+
+```markdown
+### N. <short title>
+- **Symptom:** what we saw (error text, wrong number, failing test)
+- **Root cause:** why it actually happened
+- **Fix:** what changed (files, design decision)
+- **Verified by:** the test, command or measurement that proves it
+- **Interview angle:** the one-sentence lesson
+```

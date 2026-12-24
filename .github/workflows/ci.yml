@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, types, unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check .
+      - name: Format
+        run: uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy
+      - name: Validate eval set and glossary
+        run: uv run querycraft validate-eval
+      - name: Unit tests
+        run: uv run pytest -m "not integration" --cov --cov-report=term-missing
+
+  integration:
+    name: Integration (Postgres via docker compose)
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: ci-admin-pw
+      POSTGRES_DB: olist
+      READER_PASSWORD: ci-reader-pw
+      ADMIN_DATABASE_URL: postgresql://admin:ci-admin-pw@localhost:5432/olist
+      READER_DATABASE_URL: postgresql://text2sql_reader:ci-reader-pw@localhost:5432/olist
+    steps:
+      - uses: actions/checkout@v4
+      # Uses the real compose file and init scripts, exactly as developers do.
+      - name: Start Postgres
+        run: docker compose up -d --wait db
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Integration tests (loads the CI sample)
+        run: uv run pytest -m integration -v
+      - name: Gold SQL check via CLI
+        run: uv run querycraft check-gold
+      - name: Loader container on the CI sample
+        run: |
+          docker compose --profile tools build loader
+          docker compose --profile tools run --rm \
+            -v "$PWD/tests/fixtures/olist_sample:/app/sample:ro" \
+            loader querycraft load --data-dir /app/sample
+      - name: Database logs
+        if: failure()
+        run: docker compose logs db

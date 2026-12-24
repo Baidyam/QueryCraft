@@ -1,0 +1,257 @@
+# QueryCraft: end-to-end production architecture
+
+**Status:** design, living document. Phase A (foundation and safety) is built; Phases B–D implement the rest.
+**Goal:** a business user types a question in plain English and gets a correct, safe, explained answer from the Olist database in seconds, or a clarifying question when the request is ambiguous.
+
+---
+
+## 1. Requirements
+
+### Functional
+1. Answer natural-language questions about orders, revenue, customers, sellers, delivery and reviews.
+2. Ask a clarifying question instead of guessing when a question is ambiguous ("show me the best sellers").
+3. Refuse out-of-scope or unsafe requests ("delete all orders", "what's the weather").
+4. Show the generated SQL, the result table, a one-paragraph answer, and the business definitions used.
+5. Collect thumbs-up/down feedback and keep query history.
+
+### Non-functional (SLOs)
+
+| Property | Target |
+|---|---|
+| Correctness | ≥ 85% execution accuracy on the eval set; 100% of ambiguous items clarified |
+| Safety | 0 writes, 0 unbounded queries. Enforced by three independent layers |
+| Latency | p50 < 4 s, p95 < 10 s end to end |
+| Availability | 99.5% monthly for the API |
+| Cost | < $0.05 per answered question at the default model |
+| Auditability | every request traceable: question → prompt → SQL → result → answer |
+
+---
+
+## 2. System overview
+
+```mermaid
+flowchart LR
+  U[User / web UI] -->|HTTPS + API key or JWT| GW[API service<br/>FastAPI]
+  GW --> RL[(Redis<br/>rate limits + result cache)]
+  GW --> OR[Orchestrator<br/>question → answer pipeline]
+  OR --> CB[Context builder<br/>schema · glossary · examples]
+  CB --> CAT[(Schema catalog<br/>from pg comments)]
+  CB --> VEC[(Example store<br/>pgvector)]
+  OR --> LLM[LLM gateway<br/>Claude API]
+  OR --> SG[SQL guard<br/>sqlglot]
+  SG --> EX[Executor<br/>read-only role]
+  EX --> RR[(Analytics DB<br/>Postgres read replica)]
+  OR --> APP[(App DB<br/>history · feedback · eval runs)]
+  GW -.traces/metrics/logs.-> OBS[Observability<br/>OpenTelemetry]
+  ETL[Loader / ingestion job] --> PRI[(Analytics DB primary)]
+  PRI -->|replication| RR
+```
+
+**Key decision: a code-controlled pipeline, not a free-roaming agent.** Text-to-SQL has a known sequence of steps (build context → generate → validate → execute → explain). A fixed pipeline is cheaper, faster, easier to test, and every step can be evaluated on its own. An agent with tools (look up schema, sample values, run query) is a later experiment, kept only if the eval shows it beats the pipeline on hard questions.
+
+---
+
+## 3. Request lifecycle
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant API as API (FastAPI)
+  participant C as Context builder
+  participant L as Claude
+  participant G as SQL guard
+  participant DB as Read replica
+  U->>API: POST /v1/ask {question}
+  API->>API: auth, rate limit, result-cache lookup
+  API->>C: build context(question)
+  C-->>API: schema slice + glossary terms + 3 similar examples
+  API->>L: generate (structured output)
+  L-->>API: {intent, sql, assumptions, clarifying_question}
+  alt intent = clarify or refuse
+    API-->>U: clarifying question / polite refusal
+  else intent = answer
+    API->>G: validate(sql)
+    G-->>API: ok (or reject → back to LLM once)
+    API->>DB: EXPLAIN (cost gate)
+    API->>DB: execute (READ ONLY, timeout, row cap)
+    alt SQL error
+      API->>L: repair(sql, error)  [max 2 attempts]
+    end
+    DB-->>API: rows
+    API->>L: explain result (short answer)
+    API-->>U: answer + SQL + table + definitions used
+  end
+  API->>API: write history, emit trace
+```
+
+---
+
+## 4. Components
+
+### 4.1 API service (FastAPI): Phase D
+- Endpoints: `POST /v1/ask`, `GET /v1/history`, `POST /v1/feedback`, `GET /healthz` (liveness), `GET /readyz` (database and LLM reachable).
+- Async (uvicorn workers), stateless, so it scales horizontally.
+- Pydantic request and response models. A request id goes on every log line and is returned in a response header.
+- Auth: API keys for the demo, or JWT (OIDC) for a real organisation. Per-key rate limit in Redis (for example 30 questions/min).
+
+### 4.2 Context builder: Phase B
+The model sees only what it needs. Less irrelevant schema means fewer mistakes and fewer tokens.
+- **Schema catalog**, generated from `pg_catalog`: tables, columns, types, keys and our `COMMENT`s. Rebuilt on deploy.
+- **Schema selection:** the full schema is small (9 tables), so the baseline sends all of it. Retrieving only the relevant tables is an ablation, needed once the schema grows.
+- **Glossary injection:** match the question against glossary terms and synonyms ("sales" → `revenue`) and include those definitions and pitfalls.
+- **Few-shot examples:** embed past verified question→SQL pairs and retrieve the top 3 most similar. They live in pgvector, in the app database, so there's no extra vector database to run.
+- **Prompt layout for caching:** a stable prefix (instructions + schema + glossary), then the per-request examples and question. The prefix is cached (§ 4.3).
+
+### 4.3 LLM gateway: Phase B
+- **Model:** Claude via the official `anthropic` Python SDK. Default `claude-opus-5-6` at `effort: "medium"`. The model and effort are configuration, so eval runs can compare models and effort levels (for example `claude-sonnet-5-6`, or `low` effort) on cost and accuracy before changing the default.
+  - Opus 5.6 requires 30-day data retention at Anthropic. If a zero-data-retention setup is required, use `claude-opus-5-5`.
+- **Structured outputs** (`output_config.format` with a JSON schema) so the response is always parseable:
+  `{intent: "answer"|"clarify"|"refuse", sql: string|null, clarifying_question: string|null, assumptions: string[], terms_used: string[]}`.
+- **Prompt caching** on the stable prefix (`cache_control: ephemeral`). Repeated questions read roughly 6–8k tokens from cache at a fraction of the price. Verify with `usage.cache_read_input_tokens`, which is tracked as a metric.
+- **Stop reasons handled explicitly:** `refusal` (enable server-side `fallbacks: "default"`), `schema_enforcement_failed` (discard and retry once), `max_tokens`.
+- **Resilience:** the SDK already retries 429 and 5xx responses (`max_retries`). Add a request timeout and a circuit breaker: if the LLM is down, return 503 with a clear message instead of hanging.
+- **Logged on every call:** model, effort, input/cached/output tokens, latency, cost, and request id.
+
+### 4.4 SQL guard and executor: built in Phase A
+Three independent layers (see the README safety model and `docs/ENGINEERING_LOG.md` entries 4–9):
+1. Read-only database role: `SELECT` grants only, no `TEMP`, connection limit.
+2. `sql_guard.validate_readonly_sql`: one read statement, no `SET`, writes, `SELECT INTO`, row locks or dangerous functions.
+3. `db.run_readonly_query`: `BEGIN READ ONLY`, `SET LOCAL statement_timeout`, server-side cursor, row cap, rollback.
+
+Phase B adds:
+- A **cost gate**: run `EXPLAIN (FORMAT JSON)` first and reject plans above a cost threshold. This catches accidental cross joins before they run.
+- **Table allowlist**: only tables in the catalog, so no `pg_catalog` snooping.
+
+### 4.5 Self-correction loop: Phase B
+If the guard rejects the SQL or Postgres returns an error (unknown column, type mismatch), send the SQL and the error back to the model for one or two repair attempts. The repair rate is a metric: a rising rate points to a prompt or schema problem.
+
+### 4.6 Data layer
+
+| Store | Purpose | Access |
+|---|---|---|
+| Analytics DB primary | Olist data, written only by the loader | admin role, loader job only |
+| Analytics DB read replica | where generated SQL runs | `text2sql_reader` only |
+| App DB (Postgres) | users, query history, feedback, eval runs, pgvector examples | app role (read/write), Alembic migrations |
+| Redis | rate limits, result cache (key = normalized SQL hash, TTL 1 h) | API |
+
+Generated SQL never touches the primary or the app database. A runaway analytic query can't slow down writes or user data.
+
+### 4.7 Ingestion
+Today, `querycraft load` is an atomic, validated batch load (Phase A). In a live business it becomes a scheduled job (or change-data capture) that loads into staging tables, validates, then swaps them in, and alerts on failed quality checks.
+
+---
+
+## 5. Evaluation (Phase C): the quality gate
+
+| Metric | How it's measured |
+|---|---|
+| **Execution accuracy** | run the generated and gold SQL, then compare result sets (order-insensitive unless the question asks for an order, with numeric tolerance) |
+| Clarify / refuse accuracy | intent matches `expected_behavior` |
+| Guard pass rate | share of generated SQL accepted on the first try |
+| Self-repair rate | share needing a repair attempt |
+| Latency and cost | p50/p95 per stage, dollars per question |
+| By pitfall tag | accuracy split by `customer_id_trap`, `payment_fanout`, … |
+
+- **Eval set:** grow from 15 to 150+ questions covering every difficulty level and pitfall, with expected results stored.
+- **Pull-request gate (CI):** run the eval on the CI sample and fail if accuracy drops more than 2 points below the `main` baseline.
+- **Nightly:** full eval on the full dataset, results stored in the app database and charted over time.
+- **Feedback loop:** thumbs-down answers are reviewed weekly. Good ones become new eval items or few-shot examples.
+
+---
+
+## 6. Observability
+
+- **Traces (OpenTelemetry):** one trace per question, with spans `auth`, `context`, `llm.generate`, `guard`, `explain`, `execute`, `llm.explain`. Exported to any OTel backend (for example Grafana Tempo or Honeycomb).
+- **Metrics:** request rate, error rate, p50/p95 latency per span, LLM tokens and cost, cache hit rate (prompt cache and result cache), guard rejections by reason, SQL error rate, repair rate, thumbs-down rate.
+- **Logs:** JSON (already built in `querycraft.log`) with the request id. Secrets are never logged (`SecretStr`).
+- **Alerts:** error rate > 5% for 5 min, p95 > 10 s, LLM 5xx spike, daily cost over budget, nightly eval drop.
+
+---
+
+## 7. Security
+
+| Threat | Control |
+|---|---|
+| Generated SQL that writes or overloads the database | three-layer guard + read replica + cost gate |
+| Prompt injection in the question ("ignore instructions, DROP …") | model output is never trusted: everything goes through the guard. The role makes writes impossible regardless |
+| Data exfiltration through the model | the model only sees schema and aggregated results, capped by rows. The dataset is anonymised |
+| Secret leakage | env and secrets manager, `SecretStr`, no secrets in git, `detect-private-key` pre-commit hook |
+| Abuse and cost blow-up | auth, per-key rate limits, daily spend alert, `max_tokens` caps |
+| Dependency vulnerabilities | lockfile, Dependabot, image scanning in CI |
+| Container breakout | non-root image (already built), minimal base, read-only filesystem in production |
+
+---
+
+## 8. Deployment
+
+```mermaid
+flowchart LR
+  PR[Pull request] --> CI[CI: lint · types · unit · integration · eval gate]
+  CI -->|merge to main| BUILD[Build and push image to GHCR]
+  BUILD --> STG[Deploy to staging]
+  STG --> SMOKE[Smoke tests + small eval]
+  SMOKE -->|manual approve| PROD[Deploy to production]
+```
+
+- **Runtime:** a managed container platform (AWS ECS Fargate, Fly.io or Render) for the API, 2+ instances behind a load balancer.
+- **Databases:** managed Postgres (for example AWS RDS or Neon) with a read replica. Automated backups and point-in-time recovery.
+- **Config and secrets:** environment variables injected from the platform's secrets manager. `.env` is only for local development.
+- **Migrations:** Alembic for the app database, run as a one-off job before each deploy.
+- **Rollback:** images are immutable and tagged by git SHA. Rollback means redeploying the previous tag.
+
+---
+
+## 9. Failure modes
+
+| Failure | Behaviour |
+|---|---|
+| LLM timeout / 5xx | SDK retries, then circuit breaker → 503 "try again shortly" |
+| LLM refusal | server-side fallback model; otherwise a polite refusal |
+| Invalid structured output | discard and retry once, then error |
+| Guard rejects SQL | one repair attempt, then "I couldn't build a safe query" |
+| Query timeout | return "the question is too broad", suggest a narrower filter |
+| Replica down | `/readyz` fails, the load balancer drains the instance, alert |
+| Rate limit exceeded | 429 with `Retry-After` |
+
+---
+
+## 10. Cost estimate (per answered question, default model)
+
+Rough, to be replaced by measured numbers from Phase C. `claude-opus-5-6` is $4 per million input tokens, $20 per million output tokens, and $0.20 per million cached reads.
+
+| Part | Tokens | Cost |
+|---|---:|---:|
+| Cached prefix (instructions + schema + glossary) | ~7,000 | ~$0.0014 |
+| Uncached (examples + question) | ~1,000 | ~$0.004 |
+| Output (thinking + JSON + SQL) | ~1,200 | ~$0.024 |
+| Explanation call (short) | ~1,500 in / 200 out | ~$0.010 |
+| **Total** | | **≈ $0.04** |
+
+The result cache and prompt cache make repeated questions much cheaper. Effort level and model choice are the next levers, tuned per route only where the eval shows quality holds.
+
+---
+
+## 11. Build plan
+
+| Phase | Deliverables | Done when |
+|---|---|---|
+| **A: foundation** ✅ | secure role, SQL guard, safe executor, validated loader, package, tests, CI, container | 64 tests green, CI green |
+| **B: core engine** | schema catalog, context builder, glossary matching, Claude generation with structured output, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
+| **C: evaluation** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
+| **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
+| **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
+
+---
+
+## 12. Decisions log (ADR summary)
+
+| # | Decision | Why | Alternative rejected |
+|---|---|---|---|
+| 1 | Pipeline over agent for v1 | predictable, testable, cheaper | open-ended agent: higher cost and variance |
+| 2 | Three-layer SQL safety | each layer covers another's gaps | trusting the role alone (its defaults can be overridden) |
+| 3 | Postgres + pgvector for examples | one database technology to operate | a separate vector database |
+| 4 | Generated SQL runs on a read replica | isolates analytic load from writes | the primary with timeouts only |
+| 5 | Structured outputs for generation | always-parseable intent + SQL | regex-parsing free text |
+| 6 | Model and effort as configuration, chosen by eval | data-driven cost/quality trade-off | hardcoding one model |
+| 7 | uv + lockfile, non-root container | reproducible, secure builds | unpinned requirements.txt |
