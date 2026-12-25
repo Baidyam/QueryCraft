@@ -1,0 +1,424 @@
+"""HTTP service: the same engine as the CLI, behind API keys, rate limits, a
+per-user daily budget and an answer cache.
+
+    querycraft serve                      # http://127.0.0.1:8000, docs at /docs
+
+Endpoints:
+    POST /v1/ask            question -> answer, SQL, result rows, query id
+    POST /v1/feedback       thumbs up/down on one of your own answers
+    GET  /v1/queries/{id}   one of your own past questions, from the audit trail
+    GET  /healthz           process is up (no dependencies checked)
+    GET  /readyz            databases (and Redis, if configured) reachable
+
+Every request to /v1/ask is recorded in the audit trail with the key's user id,
+including cache hits, so "every question is stored" holds for the API too.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated, Any, Literal, Protocol
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from querycraft import __version__
+from querycraft.api.cache import CACHEABLE, AnswerCache, MemoryCache, RedisCache, cache_key
+from querycraft.api.limits import MemoryRateLimiter, RateLimiter, RedisRateLimiter
+from querycraft.apikeys import ApiKey, KeyStore
+from querycraft.audit import RequestContext
+from querycraft.config import Settings
+from querycraft.pipeline import AskResult, QueryEngine
+
+log = logging.getLogger(__name__)
+
+
+# ------------------------------------------------------------------ schemas
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=5_000)
+    session_id: str | None = Field(default=None, max_length=100)
+    explain: bool = True  # False: skip the plain-language answer (one LLM call fewer)
+
+
+class AskResponse(BaseModel):
+    query_id: str
+    status: str  # answered | clarify | refused | failed
+    answer: str | None = None
+    clarifying_question: str | None = None
+    sql: str | None = None
+    columns: list[str] = []
+    rows: list[list[Any]] = []
+    row_count: int = 0
+    truncated: bool = False
+    assumptions: list[str] = []
+    error: str | None = None
+    cached: bool = False
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+    trace_id: str | None = None
+
+
+class FeedbackRequest(BaseModel):
+    query_id: uuid.UUID
+    rating: Literal[-1, 1]
+    note: str | None = Field(default=None, max_length=1_000)
+
+
+# ----------------------------------------------------------------- services
+
+
+class Keys(Protocol):
+    def lookup(self, key: str) -> ApiKey | None: ...
+    def spent_today(self, user_id: str) -> float: ...
+
+
+class Queries(Protocol):
+    def get(self, query_id: str) -> dict[str, Any] | None: ...
+    def add_feedback(
+        self, query_id: str, *, user_id: str, rating: int, note: str | None
+    ) -> None: ...
+
+
+class AuditQueries:
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def get(self, query_id: str) -> dict[str, Any] | None:
+        from querycraft.audit import get_query
+
+        return get_query(self.url, query_id)
+
+    def add_feedback(self, query_id: str, *, user_id: str, rating: int, note: str | None) -> None:
+        from querycraft.audit import add_feedback
+
+        add_feedback(self.url, query_id, user_id=user_id, rating=rating, note=note)
+
+
+@dataclass
+class Services:
+    settings: Settings
+    engine: QueryEngine
+    keys: Keys
+    queries: Queries
+    limiter: RateLimiter
+    cache: AnswerCache | None
+    checks: dict[str, Callable[[], None]] = field(default_factory=dict)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Services:
+        import psycopg
+
+        from querycraft.pipeline import build_engine
+
+        app_url = settings.require_app_url()  # keys and the audit trail live there
+        reader_url = settings.require_reader_url()
+        engine = build_engine(settings)
+
+        def db_check(url: str) -> Callable[[], None]:
+            def check() -> None:
+                with psycopg.connect(url, connect_timeout=3) as conn:
+                    conn.execute("SELECT 1")
+
+            return check
+
+        checks = {"reader_db": db_check(reader_url), "audit_db": db_check(app_url)}
+        limiter: RateLimiter
+        cache: AnswerCache | None
+        if settings.redis_url is not None:
+            import redis
+
+            client = redis.Redis.from_url(
+                settings.redis_url.get_secret_value(),
+                socket_timeout=1,
+                socket_connect_timeout=1,
+            )
+            limiter, cache = RedisRateLimiter(client), RedisCache(client)
+
+            def redis_check() -> None:
+                client.ping()
+
+            checks["redis"] = redis_check
+        else:
+            log.warning("REDIS_URL not set: rate limits and cache are per process")
+            limiter, cache = MemoryRateLimiter(), MemoryCache()
+        return cls(
+            settings=settings,
+            engine=engine,
+            keys=KeyStore(app_url, cache_seconds=settings.api_key_cache_seconds),
+            queries=AuditQueries(app_url),
+            limiter=limiter,
+            cache=cache if settings.api_cache_ttl_seconds > 0 else None,
+            checks=checks,
+        )
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def _json_value(v: Any) -> Any:
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, datetime | date):
+        return v.isoformat()
+    if isinstance(v, uuid.UUID):
+        return str(v)
+    if isinstance(v, bytes | memoryview):
+        return bytes(v).hex()
+    return v
+
+
+def _public_error(result: AskResult) -> str | None:
+    """What the caller sees. Full details stay in the audit trail (by query id)."""
+    if result.status == "refused":
+        return result.error or "This request was refused."
+    if result.status == "failed":
+        return "Could not answer this question. Use the query id to look up details."
+    return None
+
+
+def to_response(result: AskResult, *, cached: bool = False) -> AskResponse:
+    return AskResponse(
+        query_id=str(result.query_id),
+        status=result.status,
+        answer=result.answer,
+        clarifying_question=result.clarifying_question,
+        sql=result.sql,
+        columns=list(result.columns),
+        rows=[[_json_value(v) for v in r] for r in result.rows],
+        row_count=len(result.rows),
+        truncated=result.truncated,
+        assumptions=list(result.assumptions),
+        error=_public_error(result),
+        cached=cached,
+        cost_usd=round(result.usage.cost_usd, 6),
+        latency_ms=result.timings_ms.get("total", 0.0),
+        trace_id=result.trace_id,
+    )
+
+
+def _from_cache(question: str, payload: dict[str, Any]) -> AskResult:
+    """A fresh result (new query id, zero cost) carrying a cached answer."""
+    return AskResult(
+        question=question,
+        status=payload["status"],
+        answer=payload.get("answer"),
+        clarifying_question=payload.get("clarifying_question"),
+        sql=payload.get("sql"),
+        columns=payload.get("columns", []),
+        rows=[tuple(r) for r in payload.get("rows", [])],
+        truncated=payload.get("truncated", False),
+        assumptions=payload.get("assumptions", []),
+    )
+
+
+def _services(request: Request) -> Services:
+    svc: Services = request.app.state.services
+    return svc
+
+
+_bearer = HTTPBearer(auto_error=False)
+
+
+def authenticate(
+    request: Request,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> ApiKey:
+    if creds is None:
+        raise HTTPException(401, "missing API key", headers={"WWW-Authenticate": "Bearer"})
+    try:
+        key = _services(request).keys.lookup(creds.credentials)
+    except Exception as e:
+        log.error("key lookup failed", extra={"error": f"{type(e).__name__}: {e}"})
+        raise HTTPException(503, "authentication backend unavailable") from e
+    if key is None:
+        raise HTTPException(
+            401, "invalid, expired or revoked API key", headers={"WWW-Authenticate": "Bearer"}
+        )
+    return key
+
+
+AuthKey = Annotated[ApiKey, Depends(authenticate)]
+
+
+def _enforce_limits(svc: Services, key: ApiKey) -> None:
+    try:
+        allowed, reset = svc.limiter.hit(key.id, key.rate_per_minute)
+    except Exception as e:  # fail open: the daily budget still caps spend
+        log.error("rate limiter unavailable", extra={"error": f"{type(e).__name__}: {e}"})
+        allowed, reset = True, 0
+    if not allowed:
+        raise HTTPException(
+            429,
+            f"rate limit: {key.rate_per_minute} questions per minute",
+            headers={"Retry-After": str(reset)},
+        )
+    try:
+        spent = svc.keys.spent_today(key.user_id)
+    except Exception as e:  # fail closed: without the spend figure, don't spend
+        log.error("spend lookup failed", extra={"error": f"{type(e).__name__}: {e}"})
+        raise HTTPException(503, "budget check unavailable") from e
+    if spent >= key.daily_budget_usd:
+        raise HTTPException(
+            429, f"daily budget of ${key.daily_budget_usd:.2f} reached; resets at 00:00 UTC"
+        )
+
+
+# ---------------------------------------------------------------------- app
+
+
+def create_app(settings: Settings | None = None, services: Services | None = None) -> FastAPI:
+    """`services` is injected by tests; otherwise built from settings at startup."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if services is not None:
+            app.state.services = services
+        else:
+            app.state.services = Services.from_settings(settings or Settings())
+        yield
+
+    app = FastAPI(
+        title="QueryCraft",
+        version=__version__,
+        description="Ask questions about the Olist e-commerce data in plain language.",
+        lifespan=lifespan,
+    )
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/readyz")
+    def readyz(request: Request) -> JSONResponse:
+        results: dict[str, str] = {}
+        for name, check in _services(request).checks.items():
+            try:
+                check()
+                results[name] = "ok"
+            except Exception as e:
+                results[name] = f"error: {type(e).__name__}"
+        ready = all(v == "ok" for v in results.values())
+        return JSONResponse(
+            {"status": "ready" if ready else "not ready", "checks": results},
+            status_code=200 if ready else 503,
+        )
+
+    @app.post("/v1/ask")
+    def ask(body: AskRequest, request: Request, response: Response, key: AuthKey) -> AskResponse:
+        svc = _services(request)
+        question = body.question.strip()
+        if not question or len(question) > svc.settings.api_max_question_chars:
+            raise HTTPException(
+                422, f"question must be 1 to {svc.settings.api_max_question_chars} characters"
+            )
+        _enforce_limits(svc, key)
+        ctx = RequestContext(source="api", user_id=key.user_id, session_id=body.session_id)
+        t0 = time.perf_counter()
+
+        ck = None
+        if svc.cache is not None:
+            info = svc.engine.info
+            ck = cache_key(
+                question,
+                prompt_hash=info.prompt_hash,
+                glossary_hash=info.glossary_hash,
+                model=info.primary_model,
+                data=svc.settings.data_version,
+            )
+            try:
+                hit = svc.cache.get(ck)
+            except Exception as e:  # fail open: a cache outage only costs money
+                log.error("cache read failed", extra={"error": f"{type(e).__name__}: {e}"})
+                hit = None
+            if hit is not None:
+                result = _from_cache(question, hit)
+                result.timings_ms = {"total": round((time.perf_counter() - t0) * 1000, 1)}
+                svc.engine.record_external(result, ctx, cache_hit=True)
+                response.headers["X-Query-Id"] = str(result.query_id)
+                log.info(
+                    "api ask",
+                    extra={"query_id": str(result.query_id), "user": key.user_id, "cached": True},
+                )
+                return to_response(result, cached=True)
+
+        result = svc.engine.ask(question, explain=body.explain, ctx=ctx)
+        response.headers["X-Query-Id"] = str(result.query_id)
+        log.info(
+            "api ask",
+            extra={"query_id": str(result.query_id), "user": key.user_id, "status": result.status},
+        )
+        if result.error_kind == "budget":
+            raise HTTPException(503, "the service's LLM budget is used up; try again later")
+        if result.error_kind == "llm":
+            raise HTTPException(502, "the language model provider is unavailable; try again")
+        out = to_response(result)
+        if ck is not None and svc.cache is not None and result.status in CACHEABLE:
+            payload = out.model_dump(
+                include={
+                    "status",
+                    "answer",
+                    "clarifying_question",
+                    "sql",
+                    "columns",
+                    "rows",
+                    "truncated",
+                    "assumptions",
+                }
+            )
+            try:
+                svc.cache.set(ck, payload, svc.settings.api_cache_ttl_seconds)
+            except Exception as e:
+                log.error("cache write failed", extra={"error": f"{type(e).__name__}: {e}"})
+        return out
+
+    def _own_query(svc: Services, query_id: uuid.UUID, key: ApiKey) -> dict[str, Any]:
+        q = svc.queries.get(str(query_id))
+        # Someone else's question is reported as missing, not forbidden: no id probing.
+        if q is None or q.get("user_id") != key.user_id:
+            raise HTTPException(404, "no such question")
+        return q
+
+    @app.get("/v1/queries/{query_id}")
+    def get_query(query_id: uuid.UUID, request: Request, key: AuthKey) -> dict[str, Any]:
+        q = _own_query(_services(request), query_id, key)
+        fields = (
+            "id",
+            "created_at",
+            "question",
+            "status",
+            "answer",
+            "final_sql",
+            "row_count",
+            "repairs",
+            "cost_usd",
+            "latency_ms",
+            "trace_id",
+        )
+        out = {k: _json_value(q.get(k)) for k in fields}
+        out["feedback"] = [
+            {k: _json_value(v) for k, v in f.items() if k != "user_id"}
+            for f in q.get("feedback", [])
+        ]
+        return out
+
+    @app.post("/v1/feedback", status_code=201)
+    def feedback(body: FeedbackRequest, request: Request, key: AuthKey) -> dict[str, str]:
+        svc = _services(request)
+        _own_query(svc, body.query_id, key)
+        svc.queries.add_feedback(
+            str(body.query_id), user_id=key.user_id, rating=body.rating, note=body.note
+        )
+        return {"status": "recorded"}
+
+    return app

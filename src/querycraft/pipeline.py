@@ -26,6 +26,7 @@ from querycraft.config import Settings
 from querycraft.db import QueryCostError, run_readonly_query
 from querycraft.llm import (
     ANSWER_SYSTEM,
+    BudgetExceededError,
     Conversation,
     LLMError,
     LLMRefusalError,
@@ -70,6 +71,9 @@ class AskResult:
     terms_used: list[str] = field(default_factory=list)
     attempts: list[Attempt] = field(default_factory=list)
     error: str | None = None
+    # Why it failed, for callers that react differently: "budget" (spend cap
+    # reached) or "llm" (provider error after failover). None otherwise.
+    error_kind: str | None = None
     usage: Usage = field(default_factory=Usage)
     timings_ms: dict[str, float] = field(default_factory=dict)
 
@@ -191,8 +195,10 @@ class QueryEngine:
                 self._run(conv, result, explain=explain)
             except LLMRefusalError as e:
                 result.status, result.error = "refused", str(e)
+            except BudgetExceededError as e:
+                result.status, result.error, result.error_kind = "failed", str(e), "budget"
             except LLMError as e:
-                result.status, result.error = "failed", str(e)
+                result.status, result.error, result.error_kind = "failed", str(e), "llm"
             result.timings_ms["total"] = round((time.perf_counter() - t0) * 1000, 1)
             span.set_attribute("querycraft.status", result.status)
             span.set_attribute("querycraft.repairs", result.repairs)
@@ -227,6 +233,15 @@ class QueryEngine:
 
     def _redact(self, text: str | None) -> str | None:
         return redact(text) if self.settings.audit_redact_pii else text
+
+    def record_external(
+        self, result: AskResult, ctx: RequestContext, *, cache_hit: bool = False
+    ) -> None:
+        """Audit a result produced without the LLM (e.g. an answer-cache hit), so
+        every question asked is in the audit trail, not only the ones that cost money."""
+        if cache_hit:
+            result.timings_ms["cache_hit"] = 1.0
+        self._audit(result, ctx, [])
 
     def _audit(self, result: AskResult, ctx: RequestContext, calls: list[Any]) -> None:
         """Fail open: a broken audit database must not stop the user's answer,

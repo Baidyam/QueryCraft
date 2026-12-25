@@ -1,5 +1,5 @@
-# QueryCraft application image (currently used for the one-off data loader;
-# the API service will reuse it in a later phase).
+# QueryCraft application image: the HTTP API (`querycraft serve`, see
+# serving/compose.yaml) and the one-off data loader.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -23,6 +23,12 @@ COPY eval ./eval
 COPY semantic ./semantic
 
 ENV PATH="/app/.venv/bin:$PATH"
+
+# Recorded with every audited question (no .git inside the image).
+ARG GIT_SHA=unknown
+ENV GIT_SHA=$GIT_SHA
+
+EXPOSE 8000
 
 # Never run as root.
 RUN useradd --create-home --uid 10001 app

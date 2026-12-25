@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard migrate observability-up observability-down
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard migrate observability-up observability-down serve api-up api-down
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -48,6 +48,15 @@ observability-up:  ## Start Grafana (dashboards + alerts on the audit database)
 
 observability-down:  ## Stop Grafana
 	docker compose -f docker-compose.yml -f observability/compose.yaml stop grafana
+
+serve:  ## Run the HTTP API locally (http://127.0.0.1:8000/docs)
+	uv run querycraft serve
+
+api-up:  ## Build and start the API + Redis in containers
+	GIT_SHA=$$(git rev-parse --short=12 HEAD) docker compose -f docker-compose.yml -f serving/compose.yaml up -d --build --wait api
+
+api-down:  ## Stop the API + Redis containers
+	docker compose -f docker-compose.yml -f serving/compose.yaml stop api redis
 
 test:  ## Unit tests (no database needed)
 	uv run pytest -m "not integration"

@@ -1,0 +1,263 @@
+"""HTTP service without databases: auth, limits, cache and error mapping."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from querycraft.api.app import Services, _json_value, create_app
+from querycraft.api.cache import MemoryCache, cache_key, normalize_question
+from querycraft.api.limits import MemoryRateLimiter
+from querycraft.apikeys import ApiKey, generate_key, hash_key
+from querycraft.audit import RequestContext, RunInfo
+from querycraft.config import Settings
+from querycraft.pipeline import AskResult
+
+GOOD = "qc_" + "a" * 43
+KEY = ApiKey(
+    id="k1", prefix="qc_aaaaaaa", user_id="alice", name="t", rate_per_minute=3,
+    daily_budget_usd=1.0,
+)  # fmt: skip
+
+
+class FakeKeys:
+    def __init__(self, spent: float = 0.0, fail_spend: bool = False) -> None:
+        self.spent, self.fail_spend = spent, fail_spend
+
+    def lookup(self, key: str) -> ApiKey | None:
+        return KEY if key == GOOD else None
+
+    def spent_today(self, user_id: str) -> float:
+        if self.fail_spend:
+            raise RuntimeError("db down")
+        return self.spent
+
+
+@dataclass
+class FakeQueries:
+    rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+    feedback: list[tuple[str, str, int]] = field(default_factory=list)
+
+    def get(self, query_id: str) -> dict[str, Any] | None:
+        return self.rows.get(query_id)
+
+    def add_feedback(self, query_id: str, *, user_id: str, rating: int, note: str | None) -> None:
+        self.feedback.append((query_id, user_id, rating))
+
+
+@dataclass
+class FakeEngine:
+    status: str = "answered"
+    error_kind: str | None = None
+    asked: list[RequestContext] = field(default_factory=list)
+    external: list[AskResult] = field(default_factory=list)
+    info: RunInfo = field(
+        default_factory=lambda: RunInfo(
+            app_version="t",
+            git_sha="t",
+            llm_provider="t",
+            primary_model="m",
+            prompt_hash="p",
+            glossary_hash="g",
+        )
+    )
+
+    def ask(self, question: str, *, explain: bool = True, ctx: Any = None) -> AskResult:
+        self.asked.append(ctx)
+        r = AskResult(question=question, status=self.status)  # type: ignore[arg-type]
+        r.error_kind = self.error_kind
+        if self.status == "answered":
+            r.answer, r.sql = "42 orders.", "SELECT 42"
+            r.columns, r.rows = ["n"], [(Decimal("42.5"), date(2017, 1, 1))]
+        r.usage.cost_usd = 0.001
+        r.timings_ms["total"] = 12.0
+        return r
+
+    def record_external(self, result: AskResult, ctx: Any, *, cache_hit: bool = False) -> None:
+        self.external.append(result)
+
+
+class Broken:
+    def get(self, key: str) -> None:
+        raise RuntimeError("redis down")
+
+    def set(self, key: str, value: Any, ttl: int) -> None:
+        raise RuntimeError("redis down")
+
+    def hit(self, key_id: str, limit: int) -> tuple[bool, int]:
+        raise RuntimeError("redis down")
+
+
+def client(**kw: Any) -> tuple[TestClient, Services]:
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    svc = Services(
+        settings=settings,
+        engine=kw.get("engine") or FakeEngine(),  # type: ignore[arg-type]
+        keys=kw.get("keys") or FakeKeys(),
+        queries=kw.get("queries") or FakeQueries(),
+        limiter=kw.get("limiter") or MemoryRateLimiter(),
+        cache=kw.get("cache", MemoryCache()),
+    )
+    return TestClient(create_app(settings, svc)), svc
+
+
+AUTH = {"Authorization": f"Bearer {GOOD}"}
+
+
+def ask(c: TestClient, q: str = "How many orders?", **kw: Any) -> Any:
+    return c.post("/v1/ask", json={"question": q}, headers=kw.get("headers", AUTH))
+
+
+# ------------------------------------------------------------------- auth
+def test_health_needs_no_key() -> None:
+    c, _ = client()
+    with c:
+        assert c.get("/healthz").json()["status"] == "ok"
+        assert c.get("/readyz").status_code == 200
+
+
+def test_missing_or_wrong_key_is_401() -> None:
+    c, _ = client()
+    with c:
+        assert ask(c, headers={}).status_code == 401
+        r = ask(c, headers={"Authorization": "Bearer qc_nope"})
+        assert r.status_code == 401 and r.headers["www-authenticate"] == "Bearer"
+
+
+def test_keys_are_random_and_only_hashes_compare() -> None:
+    a, b = generate_key(), generate_key()
+    assert a != b and a.startswith("qc_") and len(a) > 40
+    assert hash_key(a) != a and len(hash_key(a)) == 64
+
+
+# ------------------------------------------------------------------- ask
+def test_answer_is_json_safe_and_audited_with_the_key_user() -> None:
+    c, svc = client()
+    with c:
+        r = ask(c)
+    body = r.json()
+    assert r.status_code == 200 and body["status"] == "answered"
+    assert body["rows"] == [[42.5, "2017-01-01"]] and body["cached"] is False
+    assert r.headers["x-query-id"] == body["query_id"]
+    ctx = svc.engine.asked[0]  # type: ignore[attr-defined]
+    assert ctx.user_id == "alice" and ctx.source == "api"
+
+
+def test_repeat_question_is_served_from_cache_and_still_audited() -> None:
+    c, svc = client()
+    with c:
+        first = ask(c, "How many orders?").json()
+        second = ask(c, "  how many ORDERS  ").json()
+    assert second["cached"] is True and second["cost_usd"] == 0.0
+    assert second["answer"] == first["answer"] and second["query_id"] != first["query_id"]
+    assert len(svc.engine.asked) == 1  # type: ignore[attr-defined]
+    assert len(svc.engine.external) == 1  # type: ignore[attr-defined]
+
+
+def test_failures_are_not_cached() -> None:
+    c, svc = client(engine=FakeEngine(status="failed"))
+    with c:
+        r1, r2 = ask(c).json(), ask(c).json()
+    assert r1["status"] == r2["status"] == "failed" and not r2["cached"]
+    assert "query id" in r1["error"]  # internal details stay in the audit trail
+    assert len(svc.engine.asked) == 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("kind", "code"), [("budget", 503), ("llm", 502)])
+def test_budget_and_provider_errors_map_to_status_codes(kind: str, code: int) -> None:
+    c, _ = client(engine=FakeEngine(status="failed", error_kind=kind))
+    with c:
+        assert ask(c).status_code == code
+
+
+def test_question_length_is_limited() -> None:
+    c, _ = client()
+    with c:
+        assert ask(c, "x" * 501).status_code == 422
+        assert ask(c, "   ").status_code == 422
+
+
+# ------------------------------------------------------------------ limits
+def test_rate_limit_returns_429_with_retry_after() -> None:
+    c, _ = client(cache=None)
+    with c:
+        codes = [ask(c).status_code for _ in range(4)]
+        last = ask(c)
+    assert codes == [200, 200, 200, 429]
+    assert 0 < int(last.headers["retry-after"]) <= 60
+
+
+def test_daily_budget_returns_429() -> None:
+    c, _ = client(keys=FakeKeys(spent=1.0))
+    with c:
+        r = ask(c)
+    assert r.status_code == 429 and "daily budget" in r.json()["detail"]
+
+
+def test_cache_and_limiter_outages_fail_open_but_spend_check_fails_closed() -> None:
+    c, _ = client(cache=Broken(), limiter=Broken())
+    with c:
+        assert ask(c).status_code == 200
+    c, _ = client(keys=FakeKeys(fail_spend=True))
+    with c:
+        assert ask(c).status_code == 503
+
+
+def test_memory_limiter_counts_per_key() -> None:
+    lim = MemoryRateLimiter()
+    assert [lim.hit("a", 2)[0] for _ in range(3)] == [True, True, False]
+    assert lim.hit("b", 2)[0] is True
+
+
+# ------------------------------------------------------------- queries
+def test_only_your_own_questions_are_visible() -> None:
+    mine, theirs = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    q = FakeQueries(
+        rows={
+            mine: {"id": mine, "user_id": "alice", "question": "q", "feedback": []},
+            theirs: {"id": theirs, "user_id": "bob", "question": "secret"},
+        }
+    )
+    c, _ = client(queries=q)
+    with c:
+        assert c.get(f"/v1/queries/{mine}", headers=AUTH).json()["question"] == "q"
+        assert c.get(f"/v1/queries/{theirs}", headers=AUTH).status_code == 404
+        fb = {"query_id": theirs, "rating": 1}
+        assert c.post("/v1/feedback", json=fb, headers=AUTH).status_code == 404
+        fb["query_id"] = mine
+        assert c.post("/v1/feedback", json=fb, headers=AUTH).status_code == 201
+        assert c.post("/v1/feedback", json={**fb, "rating": 5}, headers=AUTH).status_code == 422
+    assert q.feedback == [(mine, "alice", 1)]
+
+
+# ------------------------------------------------------------------ cache
+def test_cache_key_covers_everything_that_changes_the_answer() -> None:
+    base = {"prompt_hash": "p", "glossary_hash": "g", "model": "m", "data": "d"}
+    k = cache_key("How many orders?", **base)
+    assert k == cache_key("  how many   orders ", **base)
+    for field_name in base:
+        assert k != cache_key("How many orders?", **{**base, field_name: "other"})
+    assert normalize_question(" A  b? ") == "a b"
+
+
+def test_memory_cache_expires_and_is_bounded() -> None:
+    c = MemoryCache(max_items=2)
+    c.set("a", {"v": 1}, ttl=60)
+    c.set("b", {"v": 2}, ttl=60)
+    c.set("c", {"v": 3}, ttl=60)
+    assert c.get("a") is None and c.get("c") == {"v": 3}
+    c.set("d", {"v": 4}, ttl=0)
+    time.sleep(0.01)
+    assert c.get("d") is None
+
+
+def test_json_values() -> None:
+    assert _json_value(Decimal("1.5")) == 1.5
+    assert _json_value(date(2018, 1, 2)) == "2018-01-02"
+    assert _json_value(b"\x01") == "01"

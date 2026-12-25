@@ -89,11 +89,22 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_project_id: str | None = None
 
+    # --- HTTP service (Phase D, `querycraft serve`) ---
+    # Redis for the answer cache and rate limits shared across instances.
+    # Unset = in-process versions (fine for a single process).
+    redis_url: SecretStr | None = None
+    api_cache_ttl_seconds: int = Field(default=86_400, ge=0)  # 0 = no answer cache
+    # Part of the cache key: bump it when the data is reloaded, so old answers expire.
+    data_version: str = "olist-2018"
+    api_key_cache_seconds: float = Field(default=60, ge=0)  # how fast a revocation applies
+    api_max_question_chars: int = Field(default=500, ge=10, le=5_000)
+
     @field_validator(
         "langfuse_public_key",
         "langfuse_secret_key",
         "langfuse_project_id",
         "app_database_url",
+        "redis_url",
         "openrouter_api_key",
         "gemini_api_key",
         "openai_api_key",

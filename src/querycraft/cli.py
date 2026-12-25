@@ -255,6 +255,66 @@ def _cmd_audit_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ service commands
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from querycraft.api import create_app
+
+    # One worker per process: the spend ledger and in-memory limits are per process.
+    # Scale out with more instances behind a load balancer, sharing Redis.
+    uvicorn.run(
+        create_app(get_settings()),
+        host=args.host,
+        port=args.port,
+        proxy_headers=True,
+        log_config=None,  # keep querycraft's logging setup
+    )
+    return 0
+
+
+def _cmd_keys_create(args: argparse.Namespace) -> int:
+    from querycraft.apikeys import create_key
+
+    key, prefix = create_key(
+        get_settings(),
+        user_id=args.user,
+        name=args.name,
+        rate_per_minute=args.rate,
+        daily_budget_usd=args.daily_budget,
+    )
+    # Printed once, to the terminal only: it is not stored anywhere in plaintext.
+    print(f"API key for {args.user} ({args.name}), prefix {prefix}:")
+    print(key)
+    print("Store it now; it cannot be shown again. Use: Authorization: Bearer <key>")
+    return 0
+
+
+def _cmd_keys_list(args: argparse.Namespace) -> int:
+    from querycraft.apikeys import list_keys
+
+    for k in list_keys(get_settings()):
+        state = f"revoked {k['revoked_at']:%Y-%m-%d}" if k["revoked_at"] else "active"
+        print(
+            f"{k['prefix']}  {k['user_id']:<16} {k['name']:<20} {k['rate_per_minute']:>3}/min"
+            f"  ${float(k['daily_budget_usd']):.2f}/day  created {k['created_at']:%Y-%m-%d}"
+            f"  {state}"
+        )
+    return 0
+
+
+def _cmd_keys_revoke(args: argparse.Namespace) -> int:
+    from querycraft.apikeys import revoke_key
+
+    settings = get_settings()
+    revoke_key(settings, args.prefix, args.reason)
+    log.info(
+        "API key revoked",
+        extra={"prefix": args.prefix, "takes_effect_within_s": settings.api_key_cache_seconds},
+    )
+    return 0
+
+
 # ------------------------------------------------------------------ eval commands
 def _cmd_eval(args: argparse.Namespace) -> int:
     from querycraft.evaluate import run_eval
@@ -396,6 +456,26 @@ def build_parser() -> argparse.ArgumentParser:
     dbsub = p.add_subparsers(dest="db_command", required=True)
     m = dbsub.add_parser("migrate", help="create/upgrade the audit database (admin)")
     m.set_defaults(func=_cmd_migrate)
+
+    p = sub.add_parser("serve", help="run the HTTP API (docs at /docs)")
+    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 inside a container")
+    p.add_argument("--port", type=int, default=8000)
+    p.set_defaults(func=_cmd_serve)
+
+    p = sub.add_parser("keys", help="API keys for the HTTP service (admin)")
+    ksub = p.add_subparsers(dest="keys_command", required=True)
+    k = ksub.add_parser("create", help="create a key (printed once)")
+    k.add_argument("--user", required=True, help="user id recorded in the audit trail")
+    k.add_argument("--name", required=True, help="what the key is for, e.g. 'laptop'")
+    k.add_argument("--rate", type=int, default=20, help="questions per minute")
+    k.add_argument("--daily-budget", type=float, default=0.50, help="USD of LLM spend per day")
+    k.set_defaults(func=_cmd_keys_create)
+    k = ksub.add_parser("list", help="all keys (prefixes only)")
+    k.set_defaults(func=_cmd_keys_list)
+    k = ksub.add_parser("revoke", help="revoke a key by prefix")
+    k.add_argument("prefix")
+    k.add_argument("--reason")
+    k.set_defaults(func=_cmd_keys_revoke)
 
     p = sub.add_parser("history", help="recent questions from the audit trail")
     p.add_argument("--limit", type=int, default=20)

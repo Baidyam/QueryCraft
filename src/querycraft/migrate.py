@@ -50,6 +50,14 @@ def _ensure_role(cur: psycopg.Cursor[object], role: str, password: str, limit: i
     )
 
 
+def audit_admin_url(settings: Settings) -> str:
+    """Admin connection to the audit database (for key management and pruning)."""
+    audit_db = str(conninfo_to_dict(settings.require_app_url()).get("dbname") or "")
+    if not audit_db:
+        raise ConfigError("APP_DATABASE_URL must name a database, e.g. .../querycraft_audit")
+    return make_conninfo(settings.require_admin_url(), dbname=audit_db)
+
+
 def migrate(settings: Settings) -> list[str]:
     """Apply pending migrations. Returns the names of the files applied."""
     admin_url = settings.require_admin_url()

@@ -242,7 +242,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
 | **C2: evaluation at scale** ✅ | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
-| **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
+| **D: serving** (D1 API, keys, limits, cache: done; D2 web UI, D3 deploy: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
 ---
@@ -264,3 +264,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 11 | Instrument with OpenTelemetry, export to Langfuse | LLM-aware trace viewer today, no lock-in tomorrow (exporter swap) | the Langfuse SDK directly in the code |
 | 12 | Grafana alerts on the audit DB instead of a metrics pipeline (for now) | one source of truth, no extra services at CLI scale; dashboards and rules are code and tested in CI | Prometheus + exporters before there is a server to scrape |
 | 13 | Fail open on audit write errors, loudly | an audit DB outage shouldn't take answers down; failures are logged with the query id | fail closed (right for regulated data, one-line change) |
+| 14 | API keys stored as SHA-256 hashes, managed by the admin role, read-only to the service | 256-bit random keys need no slow hash; a leaked DB or compromised service can't mint, raise or un-revoke keys | OAuth/OIDC login (right for a product with users; overkill for a demo API) |
+| 15 | Per-user daily budget read from the audit trail | one source of truth for spend, already indexed by user and time; no second counter to drift | a separate Redis spend counter |
+| 16 | Rate limiter and cache fail open, budget check fails closed | an outage of a cost-saving or abuse-limiting store shouldn't stop answers, but nothing may spend money blind | fail closed everywhere (an outage of Redis takes the API down) |
+| 17 | Cache key includes prompt, glossary, model and data version | any change that could change an answer invalidates it, without manual cache flushes | time-based expiry only (serves stale answers after a prompt change) |

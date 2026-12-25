@@ -10,6 +10,7 @@ safety controls so model-generated SQL can never damage or overload the database
 
 - [Architecture](docs/ARCHITECTURE.md): end-to-end production design, request flow, SLOs, build plan
 - [Data model](docs/data-model.md): table relationship diagram and the join traps it explains
+- [HTTP API](docs/API.md): endpoints, API keys, rate limits, daily budgets, answer cache
 - [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboard and alerts
 - [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
 
@@ -112,6 +113,20 @@ uv run querycraft schema                                   # what the model is t
 reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is sent (exit code 3).
 On OpenRouter the ledger records the cost OpenRouter reports for each call, so it matches your bill.
 A typical question costs about $0.001–0.002.
+
+### HTTP API
+
+```bash
+make migrate                                                   # once: creates the API key tables
+uv run querycraft keys create --user alice --name laptop       # prints the key once
+make serve                                                     # http://127.0.0.1:8000/docs
+curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
+  -H 'content-type: application/json' -d '{"question": "Which 3 states have the most customers?"}'
+```
+
+API keys (only hashes stored), per-key rate limits, per-user daily budgets, an answer cache
+(a repeated question costs $0 and returns in under a millisecond), and every request in the
+audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
 
 ### Audit, debugging, traces and dashboards
 
@@ -244,6 +259,6 @@ is a small derived subset used only for automated tests.
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
 - [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
-- [ ] Phase D: serving: FastAPI, API keys, rate limits, cache, web UI, deploy
+- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers (done); web UI, deploy (next)
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

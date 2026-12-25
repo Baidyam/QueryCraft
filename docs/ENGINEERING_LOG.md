@@ -309,6 +309,25 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Still open:** q041 numbers weekdays 1-7 in gold; Mistral used 0-6 with correct percentages. Same label artifact as entry 36, fixed with the next paid run.
 - **Interview angle:** "A regression gate is only as good as its baseline: comparing scores across different test sets is meaningless, and it nearly passed by luck."
 
+## Phase D: serving (2026-12-25)
+
+### 38. The HTTP API: least privilege, limits that fail the right way, every request audited
+- **Goal:** serve the engine over HTTP without giving up what Phases A–C built: safety, the audit trail, and the budget.
+- **Design:**
+  - `POST /v1/ask`, `POST /v1/feedback`, `GET /v1/queries/{id}`, `/healthz`, `/readyz` (FastAPI, `querycraft serve`).
+  - API keys: `qc_` + 256 random bits, stored as SHA-256 (migration `003_api_keys.sql`, schema `auth`). The admin role creates and revokes (`querycraft keys ...`); the service role can only read, and the API container never gets the admin URL. Revocation is an insert, so key history is append-only.
+  - Per-key rate limit (Redis fixed window, or in-process); per-user daily budget summed from `audit.queries`; answer cache keyed by question + prompt + glossary + model + data version.
+  - Failure policy chosen per control: limiter and cache fail open (they save money or stop abuse; the budget still caps spend), the budget check fails closed (503), auth backend down is 503.
+  - Cache hits are recorded in the audit trail too (`timings.cache_hit`), so "every question is stored" holds for free answers.
+  - Other users' questions return 404, not 403, so ids can't be probed.
+  - Budget and provider failures now carry `error_kind` on the result, mapped to 503 and 502.
+- **Pitfall caught while containerizing:** passing `LLM_MODEL: ${LLM_MODEL:-}` in compose would set the model to an empty string, and `LLM_FALLBACK_MODELS=""` means "no backups", silently disabling failover. Unset variables are now simply not passed, so the code's defaults apply.
+- **Verified by:**
+  - 17 unit tests (auth, cache normalization and invalidation, limits, fail-open/closed, error codes, ownership).
+  - 4 integration tests on Postgres (key lifecycle, the service role cannot insert, update or delete keys, HTTP requests audited with the key's user including cache hits, daily budget from the audit trail).
+  - Live: a real question took 5.0 s and cost $0.0003; the same question again was cached (0.1 ms, $0) despite different case and punctuation; the 4th request in a minute on a 3/min key got 429 with `Retry-After`; the same flow in containers with Redis.
+- **Interview angle:** "Each control fails in the direction of its purpose: things that save money fail open, the thing that limits money fails closed."
+
 ---
 
 ## Template for new entries
