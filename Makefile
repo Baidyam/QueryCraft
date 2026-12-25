@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -36,6 +36,9 @@ format:  ## Auto-fix lint issues and format
 
 typecheck:  ## Static type check
 	uv run mypy
+
+scorecard:  ## Run the seed questions live and score them (spends ~$0.01)
+	uv run python scripts/seed_scorecard.py
 
 test:  ## Unit tests (no database needed)
 	uv run pytest -m "not integration"

@@ -194,6 +194,20 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** a parametrized test that fails over on 429 / 500 / 503 / 404 / connection error, plus tests for bad output → backup, auth error → no failover, both down → `LLMUnavailableError`, and a cooldown test with an injected clock (primary, backup, backup during cooldown, primary again after it).
 - **Interview angle:** "Fail over only on errors another model can fix, and put the backup at a different vendor. Add a cooldown so you stop paying latency to a dead endpoint, and make the clock injectable so the circuit breaker is unit-testable."
 
+### 28. First live run: the scorecard found a data trap, not a code bug
+- **Symptom:** across four live runs of the 15 seed questions, each run missed one question, and not the same one each time. The worst miss was q014 (month-over-month revenue growth in 2017), which reported January growth of **+1,101,718%**.
+- **Root cause:**
+  - The model compared January 2017 with December 2016, which has a single order (R$10.90). The SQL was valid and the arithmetic was right; the baseline month was meaningless.
+  - The dataset's edge months are nearly empty: 2016 has 329 orders (none in November), and Sep–Oct 2018 have 20.
+  - The other misses were different readings of a definition. "Most customers" was filtered to customers with a valid order, and "compare review scores" counted reviewed orders instead of reviews. The averages were identical in both.
+  - The first version of my scoring script was too strict: it failed answers rounded to 2 decimals instead of 1.
+- **Fix:**
+  - Added a `sparse_edge_months` pitfall to `semantic/glossary.yaml`: never use the edge months as a growth baseline; the first month of a within-year growth series has no previous value.
+  - Sharpened the `customer` definition: counting customers covers everyone, and the valid-order filter applies only when the question asks about orders.
+  - Added `scripts/seed_scorecard.py` (`make scorecard`) with a lenient execution match: same row count, every gold column equals some result column, row order and extra columns ignored, numbers within rounding tolerance.
+- **Verified by:** the final run passed 15/15 for $0.0089, a median of 4.2 s per question, and 1 successful self-repair. Results are in `eval/results/seed_scorecard.json` and summarized in the README. Total spend for all runs was about $0.04 of the $5 budget.
+- **Interview angle:** "The first live run found a data-quality trap, not a code bug: the SQL was correct and the answer was absurd. Context about the data (sparse months, exact definitions) mattered more than the prompt wording. Because results vary from run to run, one 15/15 proves little, which is why the next phase is a large eval with repeated runs."
+
 ---
 
 ## Template for new entries
