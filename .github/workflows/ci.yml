@@ -64,6 +64,14 @@ jobs:
         run: uv run pytest -m integration -v
       - name: Gold SQL check via CLI
         run: uv run querycraft check-gold
+      # No LLM calls: checks that the committed eval results were produced by
+      # this exact prompt + glossary + eval set, meet the accuracy floor, and
+      # don't regress against main's latest run (docs/OBSERVABILITY.md §5).
+      - name: Eval regression gate
+        run: |
+          git fetch --depth=1 origin main || true
+          git show origin/main:eval/results/history.jsonl > /tmp/baseline.jsonl 2>/dev/null || : > /tmp/baseline.jsonl
+          uv run querycraft eval-gate --baseline /tmp/baseline.jsonl
       - name: Loader container on the CI sample
         run: |
           docker compose --profile tools build loader

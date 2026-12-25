@@ -228,3 +228,89 @@ def test_runs_are_kept_and_diffed(tmp_path: Path) -> None:
 def test_find_run_errors_clearly(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         find_run("latest", tmp_path)
+
+
+# ----------------------------------------------------------------- repeats + gate
+def test_question_outcomes_and_breakdown_with_repeats() -> None:
+    from querycraft.evaluate import breakdown, question_outcomes
+
+    recs = [
+        {"id": "q1", "attempt": 1, "passed": True, "difficulty": "easy", "tags": ["a"]},
+        {"id": "q1", "attempt": 2, "passed": False, "difficulty": "easy", "tags": ["a"]},
+        {"id": "q2", "attempt": 1, "passed": True, "difficulty": "hard", "tags": ["a", "b"]},
+        {"id": "q2", "attempt": 2, "passed": True, "difficulty": "hard", "tags": ["a", "b"]},
+    ]
+    assert question_outcomes(recs) == {"q1": [True, False], "q2": [True, True]}
+    by_tag = breakdown(recs, "tags")
+    assert by_tag["a"] == {"passed": 3, "attempts": 4, "rate": 0.75}
+    assert by_tag["b"]["rate"] == 1.0
+    assert breakdown(recs, "difficulty")["easy"]["passed"] == 1
+
+
+def test_diff_treats_a_question_as_passed_only_if_every_attempt_passed() -> None:
+    a = {"run": {"passed": 1, "total": 1, "cost_usd": 0}, "results": [{"id": "q1", "passed": True}]}
+    b = {
+        "run": {"passed": 0, "total": 1, "cost_usd": 0, "accuracy": 0.5},
+        "results": [{"id": "q1", "passed": True}, {"id": "q1", "passed": False}],
+    }
+    d = diff_runs(a, b)
+    assert d["broken"] == ["q1"]
+    assert d["accuracy"] == (1.0, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("expected", "status", "ok"),
+    [("clarify", "clarify", True), ("refuse", "refused", True), ("refuse", "answered", False)],
+)
+def test_non_answer_questions_are_scored_by_behavior(expected: str, status: str, ok: bool) -> None:
+    from querycraft.evaluate import score_attempt
+
+    assert score_attempt({"expected_behavior": expected}, status, None, None) is ok
+
+
+CURRENT = {"prompt_hash": "p", "glossary_hash": "g", "questions_hash": "q"}
+
+
+def _hist(acc: float, **kw: object) -> dict[str, object]:
+    return {"prompt_hash": "p", "glossary_hash": "g", "questions_hash": "q", "accuracy": acc, **kw}
+
+
+def test_gate_passes_on_current_accurate_run() -> None:
+    from querycraft.evaluate import gate
+
+    assert gate(CURRENT, [_hist(0.9)], [_hist(0.9)], min_accuracy=0.8, max_drop=0.03) == []
+
+
+def test_gate_fails_on_stale_results() -> None:
+    from querycraft.evaluate import gate
+
+    problems = gate(
+        CURRENT, [_hist(0.95, prompt_hash="old")], None, min_accuracy=0.8, max_drop=0.03
+    )
+    assert len(problems) == 1 and "stale" in problems[0] and "prompt_hash" in problems[0]
+
+
+def test_gate_fails_on_low_accuracy_and_regression() -> None:
+    from querycraft.evaluate import gate
+
+    problems = gate(CURRENT, [_hist(0.85)], [_hist(0.95)], min_accuracy=0.9, max_drop=0.03)
+    assert any("below the minimum" in p for p in problems)
+    assert any("dropped" in p for p in problems)
+
+
+def test_gate_ignores_subset_runs_and_needs_a_full_run() -> None:
+    from querycraft.evaluate import gate
+
+    hist = [_hist(0.9), _hist(0.1, subset=["q1"], prompt_hash="other")]
+    assert gate(CURRENT, hist, None, min_accuracy=0.8, max_drop=0.03) == []
+    assert "no full eval run" in gate(CURRENT, [], None, min_accuracy=0.8, max_drop=0.03)[0]
+
+
+def test_history_backfills_old_lines(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "r.json").write_text(json.dumps({"run": {"questions_hash": "qh"}}))
+    (tmp_path / "history.jsonl").write_text(
+        json.dumps({"id": "r", "score": "3/4", "file": "r.json"}) + "\n"
+    )
+    (h,) = load_history(tmp_path)
+    assert h["accuracy"] == 0.75 and h["questions_hash"] == "qh"

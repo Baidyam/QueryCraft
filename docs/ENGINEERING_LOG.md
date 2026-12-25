@@ -266,6 +266,31 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** a structure-only check of `.env` (line numbers, names, value lengths; no values).
 - **Interview angle:** "Secrets leak through tooling, not code: a shell, a debug print, an error message. Treat a leaked key as compromised and rotate it; prevention is never handling secrets outside the process that needs them."
 
+## Phase C2: evaluation at scale (2026-12-25)
+
+### 34. 15 questions can't tell a regression from noise
+- **Symptom:** six runs of the same 15 questions scored 14, 14, 15, 13, 15, 15. With 15 questions one flaky answer moves the score 6.7 points, so no change could be judged.
+- **Root cause:** the eval set was too small, and each question ran once, so model variance and real regressions looked the same.
+- **Fix:**
+  - Grew the set to 165 questions (`eval/questions.jsonl`, renamed from `seed_questions.jsonl`): 45 easy, 59 medium, 48 hard, 13 ambiguous; 7 clarify and 6 refuse items, including a prompt injection. Topics: orders and delivery, time series, geography, products, sellers, payments, reviews, customers and cohorts.
+  - Every gold query was run and its result read by hand: no ties at a top-N cutoff, glossary definitions used (valid orders, customers by `customer_unique_id`, `COUNT(DISTINCT order_id)` after joining items). Where a natural answer is several labelled rows, gold returns one row with one column per number, because the scorer must match every gold column.
+  - `--repeat N` asks each question N times; a run reports accuracy (passed attempts / attempts), questions that passed every attempt, and flaky questions, plus accuracy by difficulty and by tag.
+  - `--workers` runs questions in parallel (default 4). The spend ledger gained a lock so parallel calls can't lose a cost record.
+  - Migration `002_eval_repeats.sql`: `eval_results` is keyed by (run, question, attempt); runs store repeats, accuracy and flaky. Grafana uses `coalesce(accuracy, passed/total)` so old runs still chart.
+  - Refuse items: the expected pipeline status is `refused`, mapped in the scorer.
+- **Verified by:** `validate-eval` (165 valid), `check-gold` (165, failed=0, 13 non-answer items skipped), 133 unit and 53 integration tests, including a 2 questions × 3 attempts run on 3 workers that stores 6 result rows and counts 1 flaky question.
+- **Interview angle:** "One run of 15 questions is an anecdote. Repeats give you a flakiness number, and a few hundred attempts give you a score you can compare."
+
+### 35. A CI gate for accuracy that doesn't call an LLM
+- **Problem:** CI must catch prompt, glossary or question changes that lower accuracy, but CI has no API key, and live runs cost money and vary.
+- **Fix:** `querycraft eval-gate` checks the committed results instead of calling a model:
+  - the latest full run's prompt, glossary and questions fingerprints must match the current code (otherwise the run is stale: run `make scorecard`, commit the results);
+  - accuracy is at least 80%;
+  - accuracy is at most 3 points below the latest run on `main` (CI reads main's `history.jsonl` with `git show`).
+  - Old history lines lacked `accuracy` and `questions_hash`; `load_history` backfills them from the run files.
+- **Verified by:** unit tests for each gate case (stale fingerprint, low accuracy, drop vs baseline, subset runs ignored). Locally the gate failed as designed right after the questions changed: `questions_hash is 6b5e2546920e but the code has 3ecd550029bf`.
+- **Interview angle:** "The expensive, noisy step runs once, on purpose, and its result is committed and reviewed. CI only checks that the committed evidence matches the code and didn't get worse."
+
 ---
 
 ## Template for new entries

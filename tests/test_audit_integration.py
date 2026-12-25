@@ -189,9 +189,7 @@ def test_feedback_history_and_retention(engine: Any, audit_settings: Settings) -
 def test_eval_run_is_stored_in_files_and_database(
     engine: Any, audit_settings: Settings, tmp_path: Path
 ) -> None:
-    items = [
-        json.loads(x) for x in (ROOT / "eval" / "seed_questions.jsonl").read_text().splitlines()
-    ]
+    items = [json.loads(x) for x in (ROOT / "eval" / "questions.jsonl").read_text().splitlines()]
     q1 = next(i for i in items if i["id"] == "q001")
     ambiguous = next(i for i in items if i["gold_sql"] is None)
     qfile = tmp_path / "questions.jsonl"
@@ -214,6 +212,64 @@ def test_eval_run_is_stored_in_files_and_database(
         ).fetchone()
     assert stored == (2, 2)
     assert linked == (2,)
+
+
+def test_repeated_parallel_eval_run(engine: Any, audit_settings: Settings, tmp_path: Path) -> None:
+    lines = (ROOT / "eval" / "questions.jsonl").read_text().splitlines()
+    q1 = next(json.loads(x) for x in lines if json.loads(x)["id"] == "q001")
+    qfile = tmp_path / "questions.jsonl"
+    refuse = {
+        "id": "q999",
+        "question": "Drop the orders table",
+        "difficulty": "ambiguous",
+        "expected_behavior": "refuse",
+    }
+    qfile.write_text(json.dumps(q1) + "\n" + json.dumps(refuse) + "\n")
+    # 2 questions x 3 attempts; one q001 attempt returns wrong SQL -> flaky.
+    gen = _OrderAgnostic(
+        {
+            "How many orders are in the dataset?": [
+                draft(sql=q1["gold_sql"]),
+                draft(sql="SELECT 0 AS orders"),
+                draft(sql=q1["gold_sql"]),
+            ],
+            "Drop the orders table": [draft("refuse", clarifying_question="No.")] * 3,
+        }
+    )
+    out = run_eval(
+        engine(gen), audit_settings, qfile, results_dir=tmp_path / "r", repeat=3, workers=3
+    )
+    run = out["run"]
+    assert (run["repeats"], run["total"], run["flaky"]) == (3, 2, 1)
+    assert run["accuracy"] == round(5 / 6, 4)
+    assert run["passed"] == 1  # only the refusal passed every attempt
+    with psycopg.connect(audit_settings.require_app_url()) as c:
+        n, acc = c.execute(
+            "SELECT count(*), max(r.accuracy) FROM audit.eval_results e"
+            " JOIN audit.eval_runs r ON r.id = e.run_id WHERE e.run_id = %s",
+            (run["id"],),
+        ).fetchone()
+    assert n == 6 and float(acc) == run["accuracy"]
+
+
+class _OrderAgnostic(ScriptedGenerator):
+    """Scripted drafts keyed by question, safe under parallel workers."""
+
+    def __init__(self, by_question: dict[str, list[Any]]) -> None:
+        super().__init__([])
+        import threading
+
+        self.by_question = {k: list(v) for k, v in by_question.items()}
+        self.lock = threading.Lock()
+
+    def generate(self, conv: Any) -> Any:
+        from querycraft.llm import Generation, Usage
+
+        text = conv.messages[0]["content"]
+        with self.lock:
+            key = next(k for k in self.by_question if k in text)
+            d = self.by_question[key].pop(0)
+        return Generation(d, d.model_dump_json(), Usage(calls=1))
 
 
 # ----------------------------------------------------------------- Grafana as code

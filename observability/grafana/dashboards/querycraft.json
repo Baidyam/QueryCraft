@@ -731,7 +731,7 @@
       "id": 18,
       "type": "timeseries",
       "title": "Eval accuracy per run",
-      "description": "Each point is one `querycraft eval` run.",
+      "description": "Each point is one `querycraft eval` run: share of passed attempts (with --repeat, over all attempts).",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "querycraft-audit"
@@ -752,7 +752,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT started_at AS \"time\", 100.0 * passed / total AS accuracy_pct FROM audit.eval_runs WHERE $__timeFilter(started_at) ORDER BY 1"
+          "rawSql": "SELECT started_at AS \"time\", 100.0 * coalesce(accuracy, passed::numeric / total) AS accuracy_pct FROM audit.eval_runs WHERE $__timeFilter(started_at) ORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -795,7 +795,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT started_at AS \"time\", left(id::text, 8) AS run, passed || '/' || total AS score, round(cost_usd, 4) AS usd, primary_model, git_sha, prompt_hash, glossary_hash FROM audit.eval_runs ORDER BY started_at DESC LIMIT 50"
+          "rawSql": "SELECT started_at AS \"time\", left(id::text, 8) AS run, passed || '/' || total AS score, round(100 * coalesce(accuracy, passed::numeric / total), 1) AS accuracy_pct, repeats, flaky, round(cost_usd, 4) AS usd, primary_model, git_sha, prompt_hash, glossary_hash FROM audit.eval_runs ORDER BY started_at DESC LIMIT 50"
         }
       ],
       "fieldConfig": {

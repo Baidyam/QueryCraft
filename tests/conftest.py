@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_DIR = ROOT / "tests" / "fixtures" / "olist_sample"
-EVAL_PATH = ROOT / "eval" / "seed_questions.jsonl"
+EVAL_PATH = ROOT / "eval" / "questions.jsonl"
 GLOSSARY_PATH = ROOT / "semantic" / "glossary.yaml"
 
 

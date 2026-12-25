@@ -241,7 +241,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | **A: foundation** ✅ | secure role, SQL guard, safe executor, validated loader, package, tests, CI, container | 64 tests green, CI green |
 | **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
-| **C2: evaluation at scale** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
+| **C2: evaluation at scale** (gate and 165 questions done; live baseline next) | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
 | **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
