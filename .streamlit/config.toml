@@ -1,0 +1,23 @@
+# Theme for the Streamlit UI (src/querycraft/ui/streamlit_app.py).
+[theme]
+base = "light"
+primaryColor = "#6a4ce2"
+backgroundColor = "#f6f7fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1c1d2b"
+borderColor = "#e4e6ef"
+baseRadius = "12px"
+font = "sans-serif"
+
+[server]
+headless = true
+# The UI only reads its own session; no uploads.
+maxUploadSize = 1
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"

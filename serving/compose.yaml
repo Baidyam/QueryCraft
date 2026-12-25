@@ -72,3 +72,32 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     restart: unless-stopped
+
+  # Streamlit UI: http://localhost:8501
+  # Talks only to the API. With UI_API_KEY set (create one with
+  # `querycraft keys create --user streamlit-demo ...`), visitors use that
+  # shared, rate-limited key; without it, each visitor pastes their own.
+  ui:
+    build:
+      context: .
+      dockerfile: serving/ui.Dockerfile
+    image: querycraft-ui:local
+    container_name: querycraft-ui
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      QUERYCRAFT_API_URL: http://api:8000
+      QUERYCRAFT_API_KEY: ${UI_API_KEY:-}
+    ports:
+      - "127.0.0.1:${UI_PORT:-8501}:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: unless-stopped

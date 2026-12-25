@@ -11,6 +11,7 @@ safety controls so model-generated SQL can never damage or overload the database
 - [Architecture](docs/ARCHITECTURE.md): end-to-end production design, request flow, SLOs, build plan
 - [Data model](docs/data-model.md): table relationship diagram and the join traps it explains
 - [HTTP API](docs/API.md): endpoints, API keys, rate limits, daily budgets, answer cache
+- [Streamlit UI](docs/UI.md): design, automatic charts, security, running it
 - [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboard and alerts
 - [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
 
@@ -128,9 +129,26 @@ API keys (only hashes stored), per-key rate limits, per-user daily budgets, an a
 (a repeated question costs $0 and returns in under a millisecond), and every request in the
 audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
 
-The same server hosts a small web UI at `/`: answer, result table, SQL, assumptions and thumbs up/down.
+### Streamlit UI
 
-![QueryCraft web UI](docs/images/web-ui.jpg)
+```bash
+make serve          # the API, in one terminal
+make ui             # the UI, in another: http://localhost:8501 (paste a key in the sidebar)
+make api-up         # or everything in containers: API :8000, Redis, UI :8501
+```
+
+![QueryCraft Streamlit UI: start page](docs/images/streamlit-home.jpg)
+
+Each answer comes with a status badge, cost, latency and cache flag, an automatic chart
+(line for time series, sorted bars for categories, a hero number for single values),
+the table with CSV download, the exact SQL, the model's assumptions and thumbs up/down:
+
+![QueryCraft Streamlit UI: an answer with its chart](docs/images/streamlit-answer.jpg)
+
+The UI is a client of the API, so keys, rate limits, budgets, the answer cache and the
+audit trail all apply. With `UI_API_KEY` set, visitors share one rate-limited demo key.
+A minimal no-build HTML page is also served by the API itself at `/`.
+Details: [docs/UI.md](docs/UI.md).
 
 ### Audit, debugging, traces and dashboards
 
@@ -263,6 +281,6 @@ is a small derived subset used only for automated tests.
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
 - [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
-- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers, web UI (done); deploy (next)
+- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers, Streamlit UI (done); deploy (next)
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

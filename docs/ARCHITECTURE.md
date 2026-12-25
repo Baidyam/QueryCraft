@@ -242,7 +242,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
 | **C2: evaluation at scale** ✅ | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
-| **D: serving** (D1 API, keys, limits, cache and D2 web UI: done; D3 deploy: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
+| **D: serving** (D1 API, keys, limits, cache and D2 Streamlit UI: done; D3 deploy: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
 ---
@@ -268,3 +268,4 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 15 | Per-user daily budget read from the audit trail | one source of truth for spend, already indexed by user and time; no second counter to drift | a separate Redis spend counter |
 | 16 | Rate limiter and cache fail open, budget check fails closed | an outage of a cost-saving or abuse-limiting store shouldn't stop answers, but nothing may spend money blind | fail closed everywhere (an outage of Redis takes the API down) |
 | 17 | Cache key includes prompt, glossary, model and data version | any change that could change an answer invalidates it, without manual cache flushes | time-based expiry only (serves stale answers after a prompt change) |
+| 18 | Streamlit UI is a client of the HTTP API | every control (keys, limits, budgets, cache, audit) applies to the UI for free; the UI holds no DB or LLM credentials | Streamlit calling the engine in-process (bypasses the API's controls) |
