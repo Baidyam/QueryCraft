@@ -36,7 +36,8 @@ visitors share the demo key.
   refused, could not answer, with icon and label, never color alone), latency,
   cost, cache flag and row count; the plain-language answer; the assumptions the
   model made; and tabs for **Chart**, **Table** (with CSV download) and **SQL**.
-  Thumbs up/down go to `/v1/feedback`.
+  Thumbs up/down go to `/v1/feedback`; a thumbs-down also removes the answer from
+  the shared cache, and the toast says so.
 * **Sidebar:** API connection status (from `/readyz`), access mode (shared demo key
   or your own key, kept only in the session), this session's question count, cache
   hits and LLM spend.

@@ -12,6 +12,12 @@ Endpoints:
 
 Every request to /v1/ask is recorded in the audit trail with the key's user id,
 including cache hits, so "every question is stored" holds for the API too.
+
+Cache behaviour (details in querycraft.api.cache and docs/API.md):
+    * a repeat question is answered from the cache, for free
+    * identical new questions arriving together share one LLM call (single-flight)
+    * a thumbs-down removes the rated answer from the cache and stops the same
+      SQL being cached again for one TTL
 """
 
 from __future__ import annotations
@@ -34,7 +40,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from querycraft import __version__
-from querycraft.api.cache import CACHEABLE, AnswerCache, MemoryCache, RedisCache, cache_key
+from querycraft.api.cache import (
+    CACHEABLE,
+    AnswerCache,
+    MemoryCache,
+    RedisCache,
+    answer_fingerprint,
+    cache_key,
+    lock_key,
+    rejected_key,
+    served_key,
+)
 from querycraft.api.limits import MemoryRateLimiter, RateLimiter, RedisRateLimiter
 from querycraft.apikeys import ApiKey, KeyStore
 from querycraft.audit import RequestContext
@@ -91,6 +107,13 @@ class FeedbackRequest(BaseModel):
     query_id: uuid.UUID
     rating: Literal[-1, 1]
     note: str | None = Field(default=None, max_length=1_000)
+
+
+class FeedbackResponse(BaseModel):
+    status: Literal["recorded"] = "recorded"
+    # True when a thumbs-down removed the answer from the shared cache, so the
+    # next person asking gets a freshly generated answer.
+    cache_evicted: bool = False
 
 
 # ----------------------------------------------------------------- services
@@ -240,6 +263,31 @@ def _from_cache(question: str, payload: dict[str, Any]) -> AskResult:
     )
 
 
+CACHED_FIELDS = {
+    "status",
+    "answer",
+    "clarifying_question",
+    "sql",
+    "columns",
+    "rows",
+    "truncated",
+    "assumptions",
+}
+POLL_SECONDS = 0.2  # how often a single-flight waiter checks for the leader's answer
+
+_FAILED = object()
+
+
+def _cache_op(what: str, fn: Callable[[], Any]) -> Any:
+    """Run one cache operation; on any error log it and return _FAILED.
+    The cache only ever saves money, so its outages never fail a request."""
+    try:
+        return fn()
+    except Exception as e:
+        log.error(f"cache {what} failed", extra={"error": f"{type(e).__name__}: {e}"})
+        return _FAILED
+
+
 def _services(request: Request) -> Services:
     svc: Services = request.app.state.services
     return svc
@@ -290,6 +338,66 @@ def _enforce_limits(svc: Services, key: ApiKey) -> None:
         raise HTTPException(
             429, f"daily budget of ${key.daily_budget_usd:.2f} reached; resets at 00:00 UTC"
         )
+
+
+def _answer(
+    svc: Services,
+    question: str,
+    explain: bool,
+    ctx: RequestContext,
+    response: Response,
+    key: ApiKey,
+) -> AskResponse:
+    """Run the engine (LLM + database) and map provider failures to status codes."""
+    result = svc.engine.ask(question, explain=explain, ctx=ctx)
+    response.headers["X-Query-Id"] = str(result.query_id)
+    log.info(
+        "api ask",
+        extra={"query_id": str(result.query_id), "user": key.user_id, "status": result.status},
+    )
+    if result.error_kind == "budget":
+        raise HTTPException(503, "the service's LLM budget is used up; try again later")
+    if result.error_kind == "llm":
+        raise HTTPException(502, "the language model provider is unavailable; try again")
+    return to_response(result)
+
+
+def _remember_served(
+    cache: AnswerCache, ttl: int, query_id: uuid.UUID, ck: str, payload: dict[str, Any]
+) -> None:
+    """Note which cache entry (and which answer) a query id was given, so a
+    thumbs-down on that id can find the entry later."""
+    entry = {"key": ck, "fp": answer_fingerprint(payload)}
+    _cache_op("write", lambda: cache.set(served_key(str(query_id)), entry, ttl))
+
+
+def _store(cache: AnswerCache, ttl: int, ck: str, out: AskResponse) -> None:
+    payload = out.model_dump(include=CACHED_FIELDS)
+    fp = answer_fingerprint(payload)
+    rejected = _cache_op("read", lambda: cache.get(rejected_key(ck)))
+    if isinstance(rejected, dict) and rejected.get("fp") == fp:
+        # Users thumbs-downed exactly this SQL: answer, but don't cache it again.
+        log.info("not caching a rejected answer", extra={"query_id": out.query_id})
+        return
+    _cache_op("write", lambda: cache.set(ck, payload, ttl))
+    _remember_served(cache, ttl, uuid.UUID(out.query_id), ck, payload)
+
+
+def _evict(cache: AnswerCache, ttl: int, query_id: str) -> bool:
+    """Thumbs-down: drop the cached answer this query id was served, if the
+    cache still holds that same answer (not a newer one), and block it from
+    being cached again for one TTL. Returns whether an entry was removed."""
+    served = _cache_op("read", lambda: cache.get(served_key(query_id)))
+    if not isinstance(served, dict):
+        return False
+    ck, fp = served.get("key"), served.get("fp")
+    if not isinstance(ck, str) or not isinstance(fp, str):
+        return False
+    _cache_op("write", lambda: cache.set(rejected_key(ck), {"fp": fp}, ttl))
+    current = _cache_op("read", lambda: cache.get(ck))
+    if not isinstance(current, dict) or answer_fingerprint(current) != fp:
+        return False
+    return _cache_op("delete", lambda: cache.delete(ck)) is not _FAILED
 
 
 # ---------------------------------------------------------------------- app
@@ -361,61 +469,80 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         ctx = RequestContext(source="api", user_id=key.user_id, session_id=body.session_id)
         t0 = time.perf_counter()
 
-        ck = None
-        if svc.cache is not None:
-            info = svc.engine.info
-            ck = cache_key(
-                question,
-                prompt_hash=info.prompt_hash,
-                glossary_hash=info.glossary_hash,
-                model=info.primary_model,
-                data=svc.settings.data_version,
-            )
-            try:
-                hit = svc.cache.get(ck)
-            except Exception as e:  # fail open: a cache outage only costs money
-                log.error("cache read failed", extra={"error": f"{type(e).__name__}: {e}"})
-                hit = None
-            if hit is not None:
-                result = _from_cache(question, hit)
-                result.timings_ms = {"total": round((time.perf_counter() - t0) * 1000, 1)}
-                svc.engine.record_external(result, ctx, cache_hit=True)
-                response.headers["X-Query-Id"] = str(result.query_id)
-                log.info(
-                    "api ask",
-                    extra={"query_id": str(result.query_id), "user": key.user_id, "cached": True},
-                )
-                return to_response(result, cached=True)
+        cache, settings = svc.cache, svc.settings
+        if cache is None:
+            return _answer(svc, question, body.explain, ctx, response, key)
 
-        result = svc.engine.ask(question, explain=body.explain, ctx=ctx)
-        response.headers["X-Query-Id"] = str(result.query_id)
-        log.info(
-            "api ask",
-            extra={"query_id": str(result.query_id), "user": key.user_id, "status": result.status},
+        info = svc.engine.info
+        ck = cache_key(
+            question,
+            prompt_hash=info.prompt_hash,
+            glossary_hash=info.glossary_hash,
+            model=info.primary_model,
+            data=settings.data_version,
         )
-        if result.error_kind == "budget":
-            raise HTTPException(503, "the service's LLM budget is used up; try again later")
-        if result.error_kind == "llm":
-            raise HTTPException(502, "the language model provider is unavailable; try again")
-        out = to_response(result)
-        if ck is not None and svc.cache is not None and result.status in CACHEABLE:
-            payload = out.model_dump(
-                include={
-                    "status",
-                    "answer",
-                    "clarifying_question",
-                    "sql",
-                    "columns",
-                    "rows",
-                    "truncated",
-                    "assumptions",
-                }
+
+        def serve_hit(hit: dict[str, Any], waited_ms: float | None = None) -> AskResponse:
+            result = _from_cache(question, hit)
+            result.timings_ms = {"total": round((time.perf_counter() - t0) * 1000, 1)}
+            if waited_ms is not None:  # answered by another request's LLM call
+                result.timings_ms["singleflight_wait"] = round(waited_ms, 1)
+            svc.engine.record_external(result, ctx, cache_hit=True)
+            _remember_served(cache, settings.api_cache_ttl_seconds, result.query_id, ck, hit)
+            response.headers["X-Query-Id"] = str(result.query_id)
+            log.info(
+                "api ask",
+                extra={
+                    "query_id": str(result.query_id),
+                    "user": key.user_id,
+                    "cached": True,
+                    "coalesced": waited_ms is not None,
+                },
             )
-            try:
-                svc.cache.set(ck, payload, svc.settings.api_cache_ttl_seconds)
-            except Exception as e:
-                log.error("cache write failed", extra={"error": f"{type(e).__name__}: {e}"})
-        return out
+            return to_response(result, cached=True)
+
+        hit = _cache_op("read", lambda: cache.get(ck))
+        if hit not in (None, _FAILED):
+            return serve_hit(hit)
+
+        # Single-flight: one request per question computes; identical ones wait.
+        token: str | None = None
+        lk = lock_key(ck)
+        wait = settings.api_singleflight_wait_seconds
+        if wait > 0 and hit is not _FAILED:
+            started = time.monotonic()
+            while True:
+                got = _cache_op(
+                    "lock", lambda: cache.acquire(lk, settings.api_singleflight_lock_seconds)
+                )
+                if got is _FAILED:
+                    break  # fail open: compute without the lock
+                if got is not None:
+                    token = got
+                    break
+                if time.monotonic() - started >= wait:
+                    log.warning("single-flight wait timed out", extra={"user": key.user_id})
+                    break
+                time.sleep(POLL_SECONDS)
+                waiting = _cache_op("read", lambda: cache.get(ck))
+                if waiting not in (None, _FAILED):
+                    return serve_hit(waiting, waited_ms=(time.monotonic() - started) * 1000)
+
+        try:
+            if token is not None:
+                # The previous holder may have finished between our first read
+                # and taking the lock: check once more before paying for the LLM.
+                again = _cache_op("read", lambda: cache.get(ck))
+                if again not in (None, _FAILED):
+                    return serve_hit(again)
+            out = _answer(svc, question, body.explain, ctx, response, key)
+            if out.status in CACHEABLE:
+                _store(cache, settings.api_cache_ttl_seconds, ck, out)
+            return out
+        finally:
+            if token is not None:
+                held = token
+                _cache_op("unlock", lambda: cache.release(lk, held))
 
     def _own_query(svc: Services, query_id: uuid.UUID, key: ApiKey) -> dict[str, Any]:
         q = svc.queries.get(str(query_id))
@@ -448,12 +575,19 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         return out
 
     @app.post("/v1/feedback", status_code=201)
-    def feedback(body: FeedbackRequest, request: Request, key: AuthKey) -> dict[str, str]:
+    def feedback(body: FeedbackRequest, request: Request, key: AuthKey) -> FeedbackResponse:
         svc = _services(request)
         _own_query(svc, body.query_id, key)
         svc.queries.add_feedback(
             str(body.query_id), user_id=key.user_id, rating=body.rating, note=body.note
         )
-        return {"status": "recorded"}
+        evicted = False
+        if body.rating == -1 and svc.cache is not None:
+            evicted = _evict(svc.cache, svc.settings.api_cache_ttl_seconds, str(body.query_id))
+            log.info(
+                "negative feedback",
+                extra={"query_id": str(body.query_id), "user": key.user_id, "evicted": evicted},
+            )
+        return FeedbackResponse(cache_evicted=evicted)
 
     return app

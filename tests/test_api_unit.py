@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -12,7 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from querycraft.api.app import Services, _json_value, create_app
-from querycraft.api.cache import MemoryCache, cache_key, normalize_question
+from querycraft.api.cache import (
+    MemoryCache,
+    answer_fingerprint,
+    cache_key,
+    lock_key,
+    normalize_question,
+)
 from querycraft.api.limits import MemoryRateLimiter
 from querycraft.apikeys import ApiKey, generate_key, hash_key
 from querycraft.audit import RequestContext, RunInfo
@@ -55,6 +63,8 @@ class FakeQueries:
 class FakeEngine:
     status: str = "answered"
     error_kind: str | None = None
+    sql: str = "SELECT 42"
+    delay: float = 0.0  # seconds an LLM call takes
     asked: list[RequestContext] = field(default_factory=list)
     external: list[AskResult] = field(default_factory=list)
     info: RunInfo = field(
@@ -70,10 +80,11 @@ class FakeEngine:
 
     def ask(self, question: str, *, explain: bool = True, ctx: Any = None) -> AskResult:
         self.asked.append(ctx)
+        time.sleep(self.delay)
         r = AskResult(question=question, status=self.status)  # type: ignore[arg-type]
         r.error_kind = self.error_kind
         if self.status == "answered":
-            r.answer, r.sql = "42 orders.", "SELECT 42"
+            r.answer, r.sql = "42 orders.", self.sql
             r.columns, r.rows = ["n"], [(Decimal("42.5"), date(2017, 1, 1))]
         r.usage.cost_usd = 0.001
         r.timings_ms["total"] = 12.0
@@ -94,8 +105,20 @@ class Broken:
         raise RuntimeError("redis down")
 
 
+class AllowAll:
+    def hit(self, key_id: str, limit: int) -> tuple[bool, int]:
+        return True, 0
+
+
+class AnyQuery(FakeQueries):
+    """Every query id exists and belongs to alice (feedback tests)."""
+
+    def get(self, query_id: str) -> dict[str, Any] | None:
+        return {"id": query_id, "user_id": "alice", "question": "q", "feedback": []}
+
+
 def client(**kw: Any) -> tuple[TestClient, Services]:
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    settings = kw.get("settings") or Settings(_env_file=None)  # type: ignore[call-arg]
     svc = Services(
         settings=settings,
         engine=kw.get("engine") or FakeEngine(),  # type: ignore[arg-type]
@@ -295,3 +318,168 @@ def test_answers_are_not_cached_by_browsers_or_proxies() -> None:
     c, _ = client()
     with c:
         assert ask(c).headers["cache-control"] == "no-store"
+
+
+# ------------------------------------------------- feedback evicts the cache
+def thumbs(c: TestClient, query_id: str, rating: int) -> Any:
+    return c.post("/v1/feedback", json={"query_id": query_id, "rating": rating}, headers=AUTH)
+
+
+def test_thumbs_down_removes_the_answer_from_the_cache() -> None:
+    c, svc = client(queries=AnyQuery(), engine=FakeEngine(), limiter=AllowAll())
+    with c:
+        first = ask(c).json()
+        assert ask(c).json()["cached"] is True
+        r = thumbs(c, first["query_id"], -1)
+        assert r.status_code == 201 and r.json() == {"status": "recorded", "cache_evicted": True}
+        svc.engine.sql = "SELECT 43"  # type: ignore[attr-defined]  # a different answer
+        fresh = ask(c).json()
+        assert fresh["cached"] is False and fresh["sql"] == "SELECT 43"
+        assert ask(c).json()["cached"] is True  # the new answer is cached normally
+    assert len(svc.engine.asked) == 2  # type: ignore[attr-defined]
+
+
+def test_thumbs_down_on_a_cache_hit_also_evicts() -> None:
+    c, _ = client(queries=AnyQuery(), limiter=AllowAll())
+    with c:
+        ask(c)
+        hit = ask(c).json()
+        assert hit["cached"] is True
+        assert thumbs(c, hit["query_id"], -1).json()["cache_evicted"] is True
+        assert ask(c).json()["cached"] is False
+
+
+def test_rejected_sql_is_not_cached_again() -> None:
+    c, svc = client(queries=AnyQuery(), limiter=AllowAll())
+    with c:
+        first = ask(c).json()
+        thumbs(c, first["query_id"], -1)
+        again = ask(c).json()  # the model writes the same SQL again
+        assert again["cached"] is False and again["sql"] == first["sql"]
+        assert ask(c).json()["cached"] is False  # still answered, never cached
+    assert len(svc.engine.asked) == 3  # type: ignore[attr-defined]
+
+
+def test_thumbs_up_and_unknown_or_stale_ids_change_nothing() -> None:
+    cache = MemoryCache()
+    c, svc = client(queries=AnyQuery(), cache=cache, limiter=AllowAll())
+    with c:
+        first = ask(c).json()
+        assert thumbs(c, first["query_id"], 1).json()["cache_evicted"] is False
+        unknown = "33333333-3333-3333-3333-333333333333"
+        assert thumbs(c, unknown, -1).json()["cache_evicted"] is False
+        # Someone else already replaced the entry with a newer answer: a late
+        # thumbs-down on the old answer must not remove the new one.
+        info = svc.engine.info
+        ck = cache_key("How many orders?", prompt_hash=info.prompt_hash,
+                       glossary_hash=info.glossary_hash, model=info.primary_model,
+                       data=svc.settings.data_version)  # fmt: skip
+        newer = {**cache.get(ck), "sql": "SELECT 44"}  # type: ignore[dict-item]
+        cache.set(ck, newer, 60)
+        assert thumbs(c, first["query_id"], -1).json()["cache_evicted"] is False
+        assert ask(c).json()["cached"] is True
+    assert len(svc.engine.asked) == 1  # type: ignore[attr-defined]
+
+
+def test_answer_fingerprint_ignores_rewording() -> None:
+    a = {"status": "answered", "sql": "SELECT 1", "answer": "One."}
+    assert answer_fingerprint(a) == answer_fingerprint({**a, "answer": "It is one."})
+    assert answer_fingerprint(a) != answer_fingerprint({**a, "sql": "SELECT 2"})
+
+
+# ----------------------------------------------------------- single-flight
+def concurrent_asks(c: TestClient, n: int, stagger: float = 0.02) -> list[Any]:
+    def one(i: int) -> Any:
+        time.sleep(i * stagger)  # the first request takes the lock
+        return ask(c).json()
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        return list(pool.map(one, range(n)))
+
+
+def test_identical_concurrent_questions_share_one_llm_call() -> None:
+    c, svc = client(engine=FakeEngine(delay=0.4), limiter=AllowAll())
+    with c:
+        out = concurrent_asks(c, 5)
+    assert len(svc.engine.asked) == 1  # type: ignore[attr-defined]
+    assert [o["status"] for o in out] == ["answered"] * 5
+    assert sum(o["cached"] for o in out) == 4 and all(
+        o["cost_usd"] == 0 for o in out if o["cached"]
+    )
+    waits = [r.timings_ms.get("singleflight_wait") for r in svc.engine.external]  # type: ignore[attr-defined]
+    assert len(waits) == 4 and all(w is not None and w > 0 for w in waits)
+    assert len({o["query_id"] for o in out}) == 5  # each request is its own audited query
+
+
+def test_waiters_take_over_when_the_leader_fails() -> None:
+    # Failures are not cached, so each waiter in turn takes the lock and tries.
+    c, svc = client(engine=FakeEngine(status="failed", delay=0.1), limiter=AllowAll())
+    with c:
+        out = concurrent_asks(c, 3)
+    assert [o["status"] for o in out] == ["failed"] * 3
+    assert len(svc.engine.asked) == 3  # type: ignore[attr-defined]
+
+
+def test_waiting_is_bounded_when_the_lock_is_never_released() -> None:
+    settings = Settings(_env_file=None, api_singleflight_wait_seconds=0.3)  # type: ignore[call-arg]
+    cache = MemoryCache()
+    c, svc = client(settings=settings, cache=cache)
+    info = svc.engine.info
+    ck = cache_key("How many orders?", prompt_hash=info.prompt_hash,
+                   glossary_hash=info.glossary_hash, model=info.primary_model,
+                   data=settings.data_version)  # fmt: skip
+    assert cache.acquire(lock_key(ck), ttl=60) is not None  # a stuck request holds it
+    with c:
+        t = time.perf_counter()
+        r = ask(c).json()
+    assert r["status"] == "answered" and 0.3 <= time.perf_counter() - t < 2
+    assert len(svc.engine.asked) == 1  # type: ignore[attr-defined]
+
+
+def test_single_flight_can_be_turned_off() -> None:
+    settings = Settings(_env_file=None, api_singleflight_wait_seconds=0)  # type: ignore[call-arg]
+    c, svc = client(settings=settings, engine=FakeEngine(delay=0.3), limiter=AllowAll())
+    with c:
+        concurrent_asks(c, 3)
+    assert len(svc.engine.asked) == 3  # type: ignore[attr-defined]
+
+
+def test_memory_lock_is_exclusive_owned_and_expires() -> None:
+    cache = MemoryCache()
+    token = cache.acquire("L", ttl=0.05)
+    assert token is not None and cache.acquire("L", ttl=1) is None
+    cache.release("L", "not-the-owner")
+    assert cache.acquire("L", ttl=1) is None  # a stranger can't release it
+    time.sleep(0.06)
+    late = cache.acquire("L", ttl=1)  # expired: someone else may take it
+    assert late is not None
+    cache.release("L", token)  # the old owner's release doesn't steal it back
+    assert cache.acquire("L", ttl=1) is None
+    cache.release("L", late)
+    assert cache.acquire("L", ttl=1) is not None
+
+
+def test_memory_cache_delete() -> None:
+    cache = MemoryCache()
+    cache.set("a", {"v": 1}, 60)
+    cache.delete("a")
+    cache.delete("missing")
+    assert cache.get("a") is None
+
+
+def test_lock_is_thread_safe() -> None:
+    cache = MemoryCache()
+    winners: list[str] = []
+    barrier = threading.Barrier(8)
+
+    def grab() -> None:
+        barrier.wait()
+        if (t := cache.acquire("L", ttl=5)) is not None:
+            winners.append(t)
+
+    threads = [threading.Thread(target=grab) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(winners) == 1

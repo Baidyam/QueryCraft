@@ -360,6 +360,27 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - The container stack: API, Redis and UI all healthy.
 - **Interview angle:** "Markdown is an output channel too: in an LLM app, rendering model text as Markdown can leak data through image URLs, so escape it like HTML."
 
+### 41. Cache under real traffic: single-flight, and letting users evict wrong answers
+- **Goal:** close two gaps in the answer cache that only show up with real users.
+  1. *Thundering herd:* 50 people asking the same new question at once all missed the cache and made 50 LLM calls.
+  2. *Sticky mistakes:* a wrong answer, once cached, was served to everyone for the full 24 h TTL.
+- **Design:**
+  - **Single-flight:** on a miss, the request takes `qc:lock:<key>` in Redis with `SET NX PX`; identical requests poll the cache every 0.2 s and get its answer for $0. The lock carries a random owner token and is released by a compare-and-delete Lua script, so a slow request whose lock expired can't delete the next holder's lock. It expires by itself after 90 s (longer than the LLM timeout), waiting is capped at 30 s, and if the leader fails the next waiter takes over. Works across API instances because the lock lives in Redis.
+  - **Eviction on thumbs-down:** every response records `qc:qid:<query id>` → (cache key, answer fingerprint). A -1 rating removes the entry only if it still holds that same answer, and writes `qc:rej:<key>` so the same SQL isn't cached again for one TTL. The fingerprint is status + SQL + clarifying question, not the prose, which the model rewords every time.
+  - Every cache step goes through one helper that logs and skips on error, so a Redis outage never fails a request (same fail-open rule as ADR 16).
+  - Observability: waiters are audited as cache hits with `timings.singleflight_wait`; `negative feedback` log lines carry `evicted`; `/v1/feedback` returns `cache_evicted`, which both UIs show.
+- **Why not compare against the audit row instead of a `qc:qid` index:** the audit trail can redact PII from the question and answer, so re-deriving the cache key from it could silently miss. The index records exactly what was served.
+- **Issues found while building:**
+  - Ruff B023 flagged a lambda capturing a loop variable in the lock loop. It was safe (called immediately), but the re-check now happens after the loop, inside the `try/finally` that releases the lock: simpler and one release path.
+  - The first eviction test failed with a `KeyError`: the fake key allows 3 questions a minute and the test asked 4, so the 4th was a 429. Eviction tests now use an allow-all limiter.
+  - The first live smoke test used a key with a $0 daily budget, to make spending impossible. Every request was refused, cache hits included, because limits run before the cache. That is the intended order (documented in API.md); the rerun used a tiny budget and only questions whose cache key was proven to exist in Redis, so no LLM call could happen.
+- **Test infrastructure:** a throwaway `redis-test` container (profile `test`, port 56379) next to `db-test`. `make test-integration` and CI start it and set `TEST_REDIS_URL`; the tests flush only that instance.
+- **Verified by:**
+  - 12 new unit tests: eviction (computed answer and cache hit), the same SQL not re-cached, thumbs-up, unknown and stale ids change nothing, 5 concurrent requests make 1 engine call, waiters take over after a failed leader, bounded wait on a stuck lock, single-flight off, lock ownership, expiry and thread safety; plus 1 UI client test for `cache_evicted`. Timing tests rerun 3 times, all passing.
+  - 3 new Redis integration tests: lock semantics on real Redis (an expired owner can't delete the new lock), **two API instances sharing one Redis answer 6 concurrent requests with one LLM call**, all audited with `singleflight_wait`; eviction plus the rejection marker in Redis.
+  - Live, free: a cached question asked with a temporary key ($0), then a thumbs-down returned `cache_evicted: true`, Redis went from 6 to 5 answers with 1 rejection marker, and the API logged `negative feedback ... evicted: true`. The temporary key was revoked.
+- **Interview angle:** "A cache in front of an LLM needs two things a plain cache doesn't: coalescing, because a miss is slow and expensive, and a way for users to invalidate, because a cached wrong answer is wrong for everyone."
+
 ---
 
 ## Template for new entries

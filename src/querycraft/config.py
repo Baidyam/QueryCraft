@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     data_version: str = "olist-2018"
     api_key_cache_seconds: float = Field(default=60, ge=0)  # how fast a revocation applies
     api_max_question_chars: int = Field(default=500, ge=10, le=5_000)
+    # Single-flight: identical new questions arriving together wait for the first
+    # one's answer instead of each calling the LLM. The wait is bounded; after it
+    # a waiter computes the answer itself. 0 turns single-flight off.
+    api_singleflight_wait_seconds: float = Field(default=30, ge=0, le=120)
+    # The lock expires on its own after this long (a crashed request can't hold it).
+    api_singleflight_lock_seconds: float = Field(default=90, gt=0, le=600)
 
     @field_validator(
         "langfuse_public_key",

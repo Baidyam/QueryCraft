@@ -76,7 +76,7 @@ assumptions the model made, thumbs up/down, and this session's questions.
 | Method | Path | Auth | What it does |
 |---|---|---|---|
 | POST | `/v1/ask` | key | `{"question", "session_id"?, "explain"?}` → answer, SQL, rows, query id. Header `X-Query-Id`. |
-| POST | `/v1/feedback` | key | `{"query_id", "rating": 1 or -1, "note"?}` on one of **your own** questions → 201 |
+| POST | `/v1/feedback` | key | `{"query_id", "rating": 1 or -1, "note"?}` on one of **your own** questions → 201 `{"status": "recorded", "cache_evicted": bool}` (a thumbs-down removes the answer from the cache, see [Answer cache](#answer-cache)) |
 | GET | `/v1/queries/{id}` | key | one of **your own** past questions from the audit trail (others' are 404, not 403: no id probing) |
 | GET | `/healthz` | none | the process is up (for liveness probes) |
 | GET | `/readyz` | none | reader DB, audit DB and Redis reachable, else 503 (for readiness probes) |
@@ -119,9 +119,79 @@ uv run querycraft keys revoke qc_5RtIMuB --reason "laptop lost"
 | Service budget (`LLM_BUDGET_USD`) | spend ledger | 503 once reached |
 | Answer cache | Redis with TTL, or in-process LRU | **fail open**: answers cost money but still work |
 
-The cache key is the normalized question plus the prompt and glossary
-fingerprints, the primary model and `DATA_VERSION`, so any change that could
-change an answer invalidates it. Only `answered` and `clarify` are cached.
+Limits run before the cache, so a user over their rate limit or daily budget
+is refused even for an answer that is cached. That is deliberate: one rule, and
+a cache hit is still a request someone can flood.
+
+## Answer cache
+
+```mermaid
+flowchart TD
+  Q[question] --> K["key = hash(normalized question, prompt, glossary, model, DATA_VERSION)"]
+  K --> H{cached?}
+  H -- yes --> R1["answer, $0, ~1 ms<br/>audited with timings.cache_hit"]
+  H -- no --> L{take lock<br/>qc:lock:key}
+  L -- got it --> E[engine: LLM + database] --> S{answered or clarify,<br/>and not rejected?}
+  S -- yes --> W[store qc:ans:key + qc:qid:query_id] --> R2[answer]
+  S -- no --> R2
+  L -- held by another request --> P[poll the cache every 0.2 s] --> H2{answer arrived?}
+  H2 -- yes --> R3["answer, $0<br/>timings.singleflight_wait"]
+  H2 -- "lock freed, no answer" --> L
+  H2 -- "waited 30 s" --> E
+```
+
+**What is cached.** The key is the normalized question (case, spacing and
+trailing punctuation ignored) plus the prompt and glossary fingerprints, the
+primary model and `DATA_VERSION`, so any change that could change an answer
+starts a fresh cache without a manual flush. Only `answered` and `clarify` are
+cached; failures are always retried. Entries live `API_CACHE_TTL_SECONDS` (24 h).
+
+**Single-flight (many identical new questions at once).** Without it, 50 people
+asking the same new question in the same second all miss the cache and make 50
+LLM calls. Now the first request takes a lock in Redis (`SET NX` with an expiry)
+and computes; the others poll the cache and get its answer for $0. Each waiter
+is still its own audited query, with `timings.singleflight_wait` (ms) showing
+how long it waited. Guard rails:
+
+* The lock expires by itself (`API_SINGLEFLIGHT_LOCK_SECONDS`, 90 s, longer
+  than the LLM timeout), so a crashed request can't block a question.
+* Release deletes the lock only if it still holds the request's own random
+  token (a small Lua script), so a slow request whose lock expired can't remove
+  the next holder's lock.
+* If the leader's result isn't cacheable (it failed), the lock is freed and the
+  next waiter takes it and tries itself.
+* Waiting is bounded (`API_SINGLEFLIGHT_WAIT_SECONDS`, 30 s); after that a
+  waiter computes on its own. `0` turns single-flight off.
+* With Redis it works across API instances; without Redis, within one process.
+
+**Thumbs-down evicts.** A wrong answer in the cache would otherwise be served
+to everyone for a day. Every answer the API returns (computed or cached)
+records which cache entry it came from, under `qc:qid:<query id>`. A `-1`
+rating then:
+
+1. removes the cache entry, but only if it still holds the answer that was
+   rated (compared by fingerprint), so a late thumbs-down can't remove a newer,
+   different answer;
+2. stores a rejection marker (`qc:rej:<key>`) for one TTL, so if the model
+   produces the same SQL again it is returned but not cached again.
+
+The fingerprint is status + SQL + clarifying question, not the prose
+explanation, which the model rewords on every call. The response's
+`cache_evicted` says whether an entry was removed; both UIs tell the user.
+Anyone with a key can evict an answer they were given. The worst case is that
+the next asker pays for one fresh LLM call, within their own rate limit and
+daily budget.
+
+**When Redis is down** every cache step is skipped and logged (fail open):
+answers still work, they just cost money, and single-flight is off.
+
+| Redis key | Holds | Expires |
+|---|---|---|
+| `qc:ans:<sha256>` | the cached answer (status, answer, SQL, columns, rows, assumptions) | cache TTL |
+| `qc:qid:<query id>` | which cache entry and answer fingerprint this query was given | cache TTL |
+| `qc:rej:<sha256>` | fingerprint of an answer users rejected | cache TTL |
+| `qc:lock:<sha256>` | single-flight lock, random owner token | lock TTL |
+| `qc:rl:<key id>:<minute>` | rate-limit counter | 120 s |
 
 ## Settings
 
@@ -132,6 +202,8 @@ change an answer invalidates it. Only `answered` and `clarify` are cached.
 | `DATA_VERSION` | `olist-2018` | bump after reloading data |
 | `API_KEY_CACHE_SECONDS` | 60 | how quickly a revocation applies |
 | `API_MAX_QUESTION_CHARS` | 500 | longer questions are rejected |
+| `API_SINGLEFLIGHT_WAIT_SECONDS` | 30 | how long identical questions wait for the first one's answer; 0 = off |
+| `API_SINGLEFLIGHT_LOCK_SECONDS` | 90 | the single-flight lock expires after this, even if its holder crashed |
 
 ## Container hardening (serving/compose.yaml)
 
@@ -145,3 +217,8 @@ persistence and evicts least-recently-used keys when full.
 * Deploy to a host with staging and production, secrets in the platform's store.
 * Spend ledger in the database instead of a file, so several instances share one budget.
 * Connection pooling (each request opens its connections today; fine at demo scale).
+* Cache, later: a semantic cache (reuse answers to reworded questions, behind
+  strict tests: "top 5" and "top 10" read alike but differ), and a separate
+  question → SQL layer so a data refresh re-runs stored SQL instead of calling
+  the LLM. Single-flight waiters hold a worker thread while they wait (bounded
+  at 30 s); an async endpoint would free it.

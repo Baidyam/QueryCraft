@@ -50,11 +50,12 @@ jobs:
       # CI's database is throwaway, so tests may use it directly.
       TEST_ADMIN_DATABASE_URL: postgresql://admin:ci-admin-pw@localhost:5432/olist
       TEST_READER_DATABASE_URL: postgresql://text2sql_reader:ci-reader-pw@localhost:5432/olist
+      TEST_REDIS_URL: redis://localhost:56379/0
     steps:
       - uses: actions/checkout@v4
       # Uses the real compose file and init scripts, exactly as developers do.
-      - name: Start Postgres
-        run: docker compose up -d --wait db
+      - name: Start Postgres and a throwaway Redis
+        run: docker compose --profile test up -d --wait db redis-test
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"

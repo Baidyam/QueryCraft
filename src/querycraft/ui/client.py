@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -72,11 +72,20 @@ class QueryCraftClient:
         data: dict[str, Any] = r.json()
         return data
 
-    def feedback(self, query_id: str, rating: int, note: str | None = None) -> bool:
+    def feedback(
+        self, query_id: str, rating: int, note: str | None = None
+    ) -> Literal["recorded", "evicted", "failed"]:
+        """'evicted': a thumbs-down also removed the answer from the shared cache."""
         try:
             r = self._http.post(
                 "/v1/feedback", json={"query_id": query_id, "rating": rating, "note": note}
             )
         except httpx.HTTPError:
-            return False
-        return r.status_code == 201
+            return "failed"
+        if r.status_code != 201:
+            return "failed"
+        try:
+            evicted = bool(r.json().get("cache_evicted"))
+        except ValueError:
+            evicted = False
+        return "evicted" if evicted else "recorded"

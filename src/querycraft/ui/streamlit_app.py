@@ -83,6 +83,12 @@ TOPICS = [
     ),
 ]
 
+FEEDBACK_TOAST = {
+    "recorded": "Thanks, feedback recorded.",
+    "evicted": "Thanks. That answer was removed from the cache; the next ask is generated fresh.",
+    "failed": "Could not record feedback.",
+}
+
 STATUS = {  # status colors are reserved for state, always with icon + label
     "answered": ("✓", "Answered", "#1f7a4d", "#e5f5ec"),
     "clarify": ("?", "Needs clarification", "#8a5a00", "#fff3d6"),
@@ -439,9 +445,9 @@ def render_answer(msg: dict[str, Any], ss: Any, idx: int) -> None:
         with left:
             rating = st.feedback("thumbs", key=f"fb-{qid}")
             if rating is not None and ss.feedback_sent.get(qid) != rating:
-                ok = _client(ss).feedback(qid, 1 if rating == 1 else -1)
+                sent = _client(ss).feedback(qid, 1 if rating == 1 else -1)
                 ss.feedback_sent[qid] = rating
-                st.toast("Thanks, feedback recorded." if ok else "Could not record feedback.")
+                st.toast(FEEDBACK_TOAST[sent])
         right.caption(f"Query id `{qid[:8]}` · audited")
 
 

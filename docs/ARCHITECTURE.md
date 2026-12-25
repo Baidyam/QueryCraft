@@ -90,10 +90,13 @@ sequenceDiagram
 ## 4. Components
 
 ### 4.1 API service (FastAPI): Phase D
-- Endpoints: `POST /v1/ask`, `GET /v1/history`, `POST /v1/feedback`, `GET /healthz` (liveness), `GET /readyz` (database and LLM reachable).
-- Async (uvicorn workers), stateless, so it scales horizontally.
-- Pydantic request and response models. A request id goes on every log line and is returned in a response header.
-- Auth: API keys for the demo, or JWT (OIDC) for a real organisation. Per-key rate limit in Redis (for example 30 questions/min).
+As built (details in [API.md](API.md)):
+- Endpoints: `POST /v1/ask`, `POST /v1/feedback`, `GET /v1/queries/{id}`, `GET /healthz` (liveness), `GET /readyz` (reader DB, audit DB and Redis reachable).
+- Stateless apart from Redis, so it scales horizontally. Pydantic request and response models; the query id is returned in the `X-Query-Id` header and is on every log line.
+- Auth: API keys (SHA-256 hashes in the audit DB, ADR 14). JWT (OIDC) would replace them for a real organisation.
+- Per-key rate limit in Redis (default 20/min), per-user daily budget from the audit trail (ADR 15).
+- Answer cache in Redis with single-flight on misses (ADR 19) and eviction on thumbs-down (ADR 20).
+- Sync endpoints on uvicorn's thread pool (the engine uses blocking psycopg and HTTP clients). Moving to async would free threads that wait on the LLM or on a single-flight lock.
 
 ### 4.2 Context builder: Phase B
 The model sees only what it needs. Less irrelevant schema means fewer mistakes and fewer tokens.
@@ -216,6 +219,9 @@ flowchart LR
 | Query timeout | return "the question is too broad", suggest a narrower filter |
 | Replica down | `/readyz` fails, the load balancer drains the instance, alert |
 | Rate limit exceeded | 429 with `Retry-After` |
+| Many identical new questions at once | single-flight: one LLM call, the others wait for its cached answer (bounded wait, self-expiring lock) |
+| A wrong answer gets cached | a thumbs-down evicts it and blocks the same SQL from being cached again for one TTL |
+| Redis down | cache, single-flight and shared rate limits are skipped (logged); answers still work |
 
 ---
 
@@ -269,3 +275,5 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 16 | Rate limiter and cache fail open, budget check fails closed | an outage of a cost-saving or abuse-limiting store shouldn't stop answers, but nothing may spend money blind | fail closed everywhere (an outage of Redis takes the API down) |
 | 17 | Cache key includes prompt, glossary, model and data version | any change that could change an answer invalidates it, without manual cache flushes | time-based expiry only (serves stale answers after a prompt change) |
 | 18 | Streamlit UI is a client of the HTTP API | every control (keys, limits, budgets, cache, audit) applies to the UI for free; the UI holds no DB or LLM credentials | Streamlit calling the engine in-process (bypasses the API's controls) |
+| 19 | Single-flight on cache misses: a Redis lock with an owner token and expiry; waiters poll the cache | identical concurrent questions cost one LLM call, across instances; a crashed holder can't block anyone | a per-process lock (doesn't work across replicas), or no coalescing (pay N times during a spike) |
+| 20 | A thumbs-down evicts the cached answer, compared by SQL fingerprint, and blocks re-caching the same SQL | users stop a wrong answer spreading within seconds, not after the 24 h TTL; a stale vote can't remove a newer answer | wait for the TTL, or an admin-only flush |

@@ -204,11 +204,14 @@ async function ask(question) {
 
 async function sendFeedback(rating, button) {
   if (!current || !current.query_id) return;
-  const { res } = await api("/v1/feedback", { query_id: current.query_id, rating });
+  const { res, data } = await api("/v1/feedback", { query_id: current.query_id, rating });
   document.querySelectorAll(".feedback button").forEach((b) => b.classList.remove("chosen"));
   if (res.ok) {
     button.classList.add("chosen");
-    $("feedback-msg").textContent = "Thanks, recorded.";
+    $("feedback-msg").textContent =
+      data && data.cache_evicted
+        ? "Thanks. This answer was removed from the cache; the next ask is generated fresh."
+        : "Thanks, recorded.";
   } else {
     $("feedback-msg").textContent = "Could not record feedback.";
   }

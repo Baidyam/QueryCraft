@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -150,3 +151,16 @@ def test_app_renders_and_answers_with_a_mocked_api(monkeypatch: pytest.MonkeyPat
     assert "![x](https" not in texts  # the injected image link was escaped
     assert len(at.tabs) == 3  # chart, table, SQL
     assert at.session_state["messages"][-1]["data"]["query_id"] == ANSWER["query_id"]
+
+
+def test_feedback_reports_cache_eviction() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        rating = json.loads(request.content)["rating"]
+        if rating == 0:
+            return httpx.Response(404, json={"detail": "no such question"})
+        return httpx.Response(201, json={"status": "recorded", "cache_evicted": rating == -1})
+
+    c = QueryCraftClient("http://api", "qc_x", transport=httpx.MockTransport(handler))
+    assert c.feedback("q", -1) == "evicted"
+    assert c.feedback("q", 1) == "recorded"
+    assert c.feedback("q", 0) == "failed"

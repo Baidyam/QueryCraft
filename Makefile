@@ -65,14 +65,15 @@ test:  ## Unit tests (no database needed)
 	uv run pytest -m "not integration"
 
 TEST_DB_ENV = TEST_ADMIN_DATABASE_URL=postgresql://admin:test-admin-pw@localhost:55432/olist \
-              TEST_READER_DATABASE_URL=postgresql://text2sql_reader:test-reader-pw@localhost:55432/olist
+              TEST_READER_DATABASE_URL=postgresql://text2sql_reader:test-reader-pw@localhost:55432/olist \
+              TEST_REDIS_URL=redis://localhost:56379/0
 
 test-integration:  ## Integration tests on a throwaway database (never touches `db`)
-	docker compose --profile test up -d --wait db-test
+	docker compose --profile test up -d --wait db-test redis-test
 	$(TEST_DB_ENV) uv run pytest -m integration
 
-test-db-down:  ## Remove the throwaway test database
-	docker compose --profile test rm -sf db-test
+test-db-down:  ## Remove the throwaway test database and Redis
+	docker compose --profile test rm -sf db-test redis-test
 
 ask:  ## Ask a question: make ask Q="What is the average order value?"
 	uv run querycraft ask "$(Q)"

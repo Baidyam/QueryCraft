@@ -126,8 +126,9 @@ curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
 ```
 
 API keys (only hashes stored), per-key rate limits, per-user daily budgets, an answer cache
-(a repeated question costs $0 and returns in under a millisecond), and every request in the
-audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
+(a repeated question costs $0 and returns in under a millisecond; identical questions arriving
+together share one LLM call; a thumbs-down removes a wrong answer from the cache), and every
+request in the audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
 
 ### Streamlit UI
 
