@@ -79,10 +79,27 @@ def _function_name(node: exp.Func) -> str:
     return node.sql_name().lower()
 
 
-def validate_readonly_sql(sql: str) -> exp.Query:
+def _check_tables(stmt: exp.Query, allowed_tables: frozenset[str]) -> None:
+    """Only catalog tables (or the query's own CTEs) may be read: no pg_catalog,
+    information_schema or other schemas."""
+    cte_names = {cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE)}
+    allowed = {t.lower() for t in allowed_tables}
+    for table in stmt.find_all(exp.Table):
+        if not isinstance(table.this, exp.Identifier):
+            continue  # table functions such as generate_series(...)
+        name = table.name.lower()
+        schema = (table.db or "").lower()
+        if schema and schema != "public":
+            raise UnsafeSQLError(f"table outside the public schema: {schema}.{name}")
+        if name not in allowed and name not in cte_names:
+            raise UnsafeSQLError(f"unknown table: {name}")
+
+
+def validate_readonly_sql(sql: str, *, allowed_tables: frozenset[str] | None = None) -> exp.Query:
     """Return the parsed statement if `sql` is a single safe read query.
 
-    Raises UnsafeSQLError otherwise.
+    If `allowed_tables` is given, every table referenced must be in it (or be a
+    CTE defined by the query). Raises UnsafeSQLError otherwise.
     """
     if not sql or not sql.strip():
         raise UnsafeSQLError("empty query")
@@ -105,4 +122,6 @@ def validate_readonly_sql(sql: str) -> exp.Query:
         if isinstance(node, exp.Func) and _function_name(node) in FORBIDDEN_FUNCTIONS:
             raise UnsafeSQLError(f"forbidden function: {_function_name(node)}")
 
+    if allowed_tables is not None:
+        _check_tables(stmt, allowed_tables)
     return stmt

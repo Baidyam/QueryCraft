@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration ci sample
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -37,11 +37,24 @@ format:  ## Auto-fix lint issues and format
 typecheck:  ## Static type check
 	uv run mypy
 
+scorecard:  ## Run the seed questions live and score them (spends ~$0.01)
+	uv run python scripts/seed_scorecard.py
+
 test:  ## Unit tests (no database needed)
 	uv run pytest -m "not integration"
 
-test-integration:  ## Integration tests (needs `make up` and DB URLs in the environment)
-	set -a && . ./.env && set +a && uv run pytest -m integration
+TEST_DB_ENV = TEST_ADMIN_DATABASE_URL=postgresql://admin:test-admin-pw@localhost:55432/olist \
+              TEST_READER_DATABASE_URL=postgresql://text2sql_reader:test-reader-pw@localhost:55432/olist
+
+test-integration:  ## Integration tests on a throwaway database (never touches `db`)
+	docker compose --profile test up -d --wait db-test
+	$(TEST_DB_ENV) uv run pytest -m integration
+
+test-db-down:  ## Remove the throwaway test database
+	docker compose --profile test rm -sf db-test
+
+ask:  ## Ask a question: make ask Q="What is the average order value?"
+	uv run querycraft ask "$(Q)"
 
 ci: lint typecheck test  ## Run the same checks as CI's first job
 	uv run querycraft validate-eval

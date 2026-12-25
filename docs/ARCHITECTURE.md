@@ -1,6 +1,6 @@
 # QueryCraft: end-to-end production architecture
 
-**Status:** design, living document. Phase A (foundation and safety) is built; Phases B–D implement the rest.
+**Status:** living document. Phase A (foundation and safety) and Phase B (core engine) are built (Phase B awaits its first live run against a real LLM); Phases C–D implement the rest.
 **Goal:** a business user types a question in plain English and gets a correct, safe, explained answer from the Olist database in seconds, or a clarifying question when the request is ambiguous.
 
 ---
@@ -37,7 +37,7 @@ flowchart LR
   OR --> CB[Context builder<br/>schema · glossary · examples]
   CB --> CAT[(Schema catalog<br/>from pg comments)]
   CB --> VEC[(Example store<br/>pgvector)]
-  OR --> LLM[LLM gateway<br/>Claude API]
+  OR --> LLM[LLM gateway<br/>OpenAI-compatible API]
   OR --> SG[SQL guard<br/>sqlglot]
   SG --> EX[Executor<br/>read-only role]
   EX --> RR[(Analytics DB<br/>Postgres read replica)]
@@ -59,7 +59,7 @@ sequenceDiagram
   participant U as User
   participant API as API (FastAPI)
   participant C as Context builder
-  participant L as Claude
+  participant L as LLM
   participant G as SQL guard
   participant DB as Read replica
   U->>API: POST /v1/ask {question}
@@ -104,12 +104,14 @@ The model sees only what it needs. Less irrelevant schema means fewer mistakes a
 - **Prompt layout for caching:** a stable prefix (instructions + schema + glossary), then the per-request examples and question. The prefix is cached (§ 4.3).
 
 ### 4.3 LLM gateway: Phase B
-- **Model:** Claude via the official `anthropic` Python SDK. Default `claude-opus-5-6` at `effort: "medium"`. The model and effort are configuration, so eval runs can compare models and effort levels (for example `claude-sonnet-5-6`, or `low` effort) on cost and accuracy before changing the default.
-  - Opus 5.6 requires 30-day data retention at Anthropic. If a zero-data-retention setup is required, use `claude-opus-5-5`.
-- **Structured outputs** (`output_config.format` with a JSON schema) so the response is always parseable:
+- **Provider-neutral:** one client (`OpenAICompatibleClient`, official `openai` SDK) speaks the chat-completions protocol that OpenAI, Google Gemini, Mistral and Ollama all expose. Provider, model and base URL are configuration (`LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`). Default: OpenRouter (one key, hundreds of models) with primary `openai/gpt-5.6-luna` and backup `mistralai/mistral-small-2603`; Gemini, OpenAI, Mistral and local Ollama are alternatives. Phase C evals compare models on accuracy and cost before the defaults are fixed.
+- **Failover:** an ordered model list. On unavailability (timeout, connection error, 429, 5xx, 404 model gone) or schema-invalid output after one retry, the next model answers. An unavailable model is skipped for `LLM_COOLDOWN_S` (a minimal circuit breaker), and SDK retries are kept low (`LLM_MAX_RETRIES=1`) so failover takes seconds, not minutes. Refusals, truncation, auth/credit errors and the budget guard don't fail over, because a second model wouldn't fix them. Primary and backup come from different vendors. OpenRouter also routes each model across several hosting providers, which is a layer below ours.
+- **Budget guard:** every call is priced: OpenRouter reports the billed cost per call (`usage.cost`); otherwise a price table or `LLM_PRICE_*` overrides (an unknown model without prices is a config error) and recorded in a spend ledger. When the total reaches `LLM_BUDGET_USD` the client refuses to send further requests. The CLI keeps the ledger in a local JSON file; the service will keep it in the app database so all replicas share one budget.
+- **Structured outputs** (`response_format: json_schema`, strict) so the response is parseable:
   `{intent: "answer"|"clarify"|"refuse", sql: string|null, clarifying_question: string|null, assumptions: string[], terms_used: string[]}`.
-- **Prompt caching** on the stable prefix (`cache_control: ephemeral`). Repeated questions read roughly 6–8k tokens from cache at a fraction of the price. Verify with `usage.cache_read_input_tokens`, which is tracked as a metric.
-- **Stop reasons handled explicitly:** `refusal` (enable server-side `fallbacks: "default"`), `schema_enforcement_failed` (discard and retry once), `max_tokens`.
+  Schema enforcement varies by provider, so the reply is always re-validated with pydantic (fenced JSON tolerated) and retried once if it doesn't match.
+- **Prompt caching:** OpenAI and Gemini cache long identical prefixes automatically, so the prompt keeps the stable prefix first and byte-for-byte deterministic. Verify with `usage.prompt_tokens_details.cached_tokens`, tracked per call.
+- **Finish reasons handled explicitly:** `message.refusal` → refuse, `finish_reason: length` → error (never parse truncated JSON), malformed JSON → one retry.
 - **Resilience:** the SDK already retries 429 and 5xx responses (`max_retries`). Add a request timeout and a circuit breaker: if the LLM is down, return 503 with a clear message instead of hanging.
 - **Logged on every call:** model, effort, input/cached/output tokens, latency, cost, and request id.
 
@@ -218,17 +220,16 @@ flowchart LR
 
 ## 10. Cost estimate (per answered question, default model)
 
-Rough, to be replaced by measured numbers from Phase C. `claude-opus-5-6` is $4 per million input tokens, $20 per million output tokens, and $0.20 per million cached reads.
+Rough, to be replaced by measured numbers from Phase C. Example: `gpt-5.4-nano` at $0.20 per million input tokens, $1.25 per million output tokens (list prices, December 2026; check the provider's pricing page).
 
 | Part | Tokens | Cost |
 |---|---:|---:|
-| Cached prefix (instructions + schema + glossary) | ~7,000 | ~$0.0014 |
-| Uncached (examples + question) | ~1,000 | ~$0.004 |
-| Output (thinking + JSON + SQL) | ~1,200 | ~$0.024 |
-| Explanation call (short) | ~1,500 in / 200 out | ~$0.010 |
-| **Total** | | **≈ $0.04** |
+| Prompt (prefix ~2,600 + question) | ~3,000 | ~$0.0006 |
+| Output (JSON + SQL) | ~300 | ~$0.0004 |
+| Explanation call (short) | ~800 in / 100 out | ~$0.0003 |
+| **Total** | | **≈ $0.0013** |
 
-The result cache and prompt cache make repeated questions much cheaper. Effort level and model choice are the next levers, tuned per route only where the eval shows quality holds.
+So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid model, including repairs. The default `openai/gpt-5.6-luna` on OpenRouter is priced like `gpt-5.4-nano` ($0.20 / $1.20); its reasoning tokens bill as output, so measured cost may run higher (Phase C will measure it). The 15-question eval costs about 2 cents per run.
 
 ---
 
@@ -237,7 +238,7 @@ The result cache and prompt cache make repeated questions much cheaper. Effort l
 | Phase | Deliverables | Done when |
 |---|---|---|
 | **A: foundation** ✅ | secure role, SQL guard, safe executor, validated loader, package, tests, CI, container | 64 tests green, CI green |
-| **B: core engine** | schema catalog, context builder, glossary matching, Claude generation with structured output, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
+| **B: core engine** (built; live run pending) | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C: evaluation** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
 | **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
@@ -255,3 +256,5 @@ The result cache and prompt cache make repeated questions much cheaper. Effort l
 | 5 | Structured outputs for generation | always-parseable intent + SQL | regex-parsing free text |
 | 6 | Model and effort as configuration, chosen by eval | data-driven cost/quality trade-off | hardcoding one model |
 | 7 | uv + lockfile, non-root container | reproducible, secure builds | unpinned requirements.txt |
+| 8 | One OpenAI-compatible client for all providers, plus a hard $ budget | cheapest provider wins on eval; spend can't run away; no vendor lock-in | one vendor SDK per provider, or no spend control |
+| 9 | Client-side failover across two vendors' models, with cooldown | an outage or bad output degrades to the backup, not to an error; behaviour is testable and logged | relying only on the gateway's routing |

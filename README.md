@@ -18,20 +18,27 @@ safety controls so model-generated SQL can never damage or overload the database
 src/querycraft/
   config.py          typed settings from env / .env (secrets wrapped, never logged)
   log.py             console or JSON logging
-  sql_guard.py       app-level SQL guard: one read-only statement, no writes/SET/dangerous functions
-  db.py              run_readonly_query: guard + READ ONLY txn + per-query timeout + row cap
+  sql_guard.py       app-level SQL guard: one read-only statement, catalog tables only, no writes/SET/dangerous functions
+  db.py              run_readonly_query: guard + cost gate (EXPLAIN) + READ ONLY txn + timeout + row cap
+  catalog.py         schema description for the model, read from pg_catalog
+  prompts.py         cache-friendly prompt: stable prefix (instructions, schema, glossary, examples) + question
+  llm.py             provider-neutral LLM client (OpenRouter/Gemini/OpenAI/Mistral/Ollama): primary + backup model failover, structured output, $ budget cap
+  pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer
   loader.py          atomic, validated CSV -> Postgres loader
   eval_set.py        eval set schema + validation
-  semantic.py        glossary schema + validation
+  semantic.py        glossary + few-shot example schemas, term matching
   gold_check.py      runs every gold SQL through the guard as the read-only role
   cli.py             `querycraft` command
 sql/
   01_schema.sql      tables, keys, indexes, column comments (LLM context)
   02_readonly_role.sh read-only role; password from READER_PASSWORD env var
 semantic/glossary.yaml     business definitions and known pitfalls
+semantic/examples.jsonl    few-shot examples (kept disjoint from the eval set)
 eval/seed_questions.jsonl  eval questions tagged by difficulty and pitfall
+eval/results/               latest live scorecard (JSON: SQL, answer, cost, latency per question)
 tests/                     unit + integration tests; fixtures/olist_sample = small CI dataset
 scripts/make_sample.py     rebuilds the CI sample from the full dataset
+scripts/seed_scorecard.py  runs the seed questions live and scores them against gold SQL (`make scorecard`)
 ```
 
 ## Safety model
@@ -66,6 +73,38 @@ make load          # full dataset; strict row-count check, all-or-nothing
 make check-gold    # every gold SQL runs as the read-only role
 ```
 
+### Ask questions
+
+QueryCraft talks to any OpenAI-compatible API. The default is **OpenRouter**: one key, any model.
+
+1. Create a key at https://openrouter.ai/keys. Add a few dollars of credit, and set a credit limit on the key as a second safety net.
+2. Put it in `.env` (git-ignored): `OPENROUTER_API_KEY=...`
+
+| Role | Model | Price per 1M tokens (in / out) |
+|---|---|---|
+| Primary | `openai/gpt-5.6-luna` | $0.20 / $1.20 |
+| Backup, used if the primary is down | `mistralai/mistral-small-2603` (Mistral Small 4) | $0.15 / $0.60 |
+
+The two come from different companies, so one vendor's outage can't take both down. If the primary
+times out, is rate-limited (429), returns a 5xx, no longer exists (404) or returns unusable output,
+the backup answers instead, and the failed model is skipped for `LLM_COOLDOWN_S` (60 s). Change them with
+`LLM_MODEL` and `LLM_FALLBACK_MODELS` (comma-separated). Other providers: `LLM_PROVIDER=gemini` /
+`openai` / `mistral` with their own key, or `ollama` for a local model at $0.
+
+Then:
+
+```bash
+make ask Q="What is the average order value?"
+uv run querycraft ask "Show me the best sellers"          # -> clarifying question
+uv run querycraft ask "Revenue by state in 2018" --json   # full result, tokens, cost, timings
+uv run querycraft schema                                   # what the model is told about the DB
+```
+
+**Spending cap:** every call is priced and added to `.querycraft/spend.json`. Once the total
+reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is sent (exit code 3).
+On OpenRouter the ledger records the cost OpenRouter reports for each call, so it matches your bill.
+A typical question costs about $0.001–0.002.
+
 `make help` lists all commands. The loader can also run as a container:
 `docker compose --profile tools run --rm loader`.
 
@@ -86,11 +125,51 @@ open -a Docker   # wait about 30 s, then: docker info
 
 If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to factory defaults".
 
+## Live scorecard
+
+The 15 seed questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard`. It spends about $0.01, counted against the budget cap.
+
+**Latest run (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`): 15 / 15 passed.**
+
+| | |
+|---|---|
+| Passed | **15 / 15** (14 answered correctly, 1 ambiguous question correctly answered with a clarifying question) |
+| Cost | **$0.0089** total, about **$0.0006 per question** (2 LLM calls each) |
+| Latency | median 4.2 s, slowest 7.9 s per question (almost all of it LLM time) |
+| Self-repairs | 1 (q012: the first SQL failed, the error went back to the model, and the second attempt was right) |
+| Backup model used | 0 times (the primary was up for every call) |
+
+| ID | Difficulty | Question | Result |
+|---|---|---|---|
+| q001 | easy | How many orders are in the dataset? | ✅ |
+| q002 | easy | How many unique customers have placed an order? | ✅ |
+| q003 | easy | Which 5 states have the most customers? | ✅ |
+| q004 | easy | What is the total payment value by payment type? | ✅ |
+| q005 | medium | How many orders were placed each month in 2017? | ✅ |
+| q006 | medium | What are the top 10 product categories by revenue? Use English names. | ✅ |
+| q007 | medium | What is the average order value? | ✅ |
+| q008 | medium | What is the average delivery time in days for each customer state, slowest first? | ✅ |
+| q009 | easy | Which installment count is most common for credit card payments? | ✅ |
+| q010 | hard | What percentage of delivered orders arrived late? | ✅ |
+| q011 | hard | How does the average review score compare between late and on-time deliveries? | ✅ |
+| q012 | hard | What share of customers are repeat customers? | ✅ (after 1 repair) |
+| q013 | hard | Who are the top 10 sellers by revenue, and what is each one's average review score? | ✅ |
+| q014 | hard | What was the month-over-month revenue growth in 2017? | ✅ |
+| q015 | ambiguous | Show me the best sellers. | ✅ asked: merchants or products, by revenue or units sold? |
+
+**How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior, for example a clarifying question.
+
+**Read this honestly.** 15 questions is a smoke test, not a benchmark. Three earlier runs each scored 14 / 15, and a different question missed each time:
+- One miss was a real data problem: January 2017 growth was computed against December 2016, a month with a single order (+1,101,718%). The fix is a new glossary pitfall about the nearly empty edge months.
+- The other two misses were reasonable alternative readings: one counted only customers with a valid order, and one counted reviewed orders instead of reviews. A sharper glossary definition fixed the first; the second passed on rerun.
+
+LLM output varies from run to run, which is why Phase C adds 150+ questions, repeated runs and a CI regression gate. The full per-question output (SQL, answer, cost, latency) is in [eval/results/seed_scorecard.json](eval/results/seed_scorecard.json).
+
 ## Development
 
 ```bash
 make ci                 # lint, format check, mypy, unit tests, eval validation
-make test-integration   # needs `make up`; loads the CI sample and tests the safety layers
+make test-integration   # starts a throwaway test DB (never touches your data) and runs DB tests
 ```
 
 CI (GitHub Actions) runs the same checks, then starts Postgres with the real
@@ -117,7 +196,7 @@ is a small derived subset used only for automated tests.
 
 - [x] Phase 1: schema, loader, glossary, seed eval set
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
-- [ ] Phase B: core engine: schema + glossary context, SQL generation, self-correction
+- [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [ ] Phase C: eval harness: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model
