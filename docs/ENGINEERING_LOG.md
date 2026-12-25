@@ -328,6 +328,17 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - Live: a real question took 5.0 s and cost $0.0003; the same question again was cached (0.1 ms, $0) despite different case and punctuation; the 4th request in a minute on a 3/min key got 429 with `Retry-After`; the same flow in containers with Redis.
 - **Interview angle:** "Each control fails in the direction of its purpose: things that save money fail open, the thing that limits money fails closed."
 
+### 39. Web UI: treat the model's output as hostile
+- **Goal:** a page an interviewer can use in ten seconds, without adding a frontend build or framework.
+- **Design:** plain HTML, CSS and JS served by the API (`/`, `/static/*`); key kept in `sessionStorage`; answer, table (numbers right-aligned), SQL with copy, assumptions, thumbs up/down, session history; light and dark themes, phone layout.
+- **Security:**
+  - The answer, SQL, column names and cell values all come from an LLM or the database, so they are untrusted. They are only written with `textContent`.
+  - A unit test fails the build if `innerHTML` and similar sinks appear in the script. It caught its first violation immediately: a code comment that contained the word.
+  - A strict CSP on UI paths only (`/docs` needs Swagger's CDN), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and `Cache-Control: no-store` on API answers, which are per user.
+- **Checked in the browser:** desktop and phone layouts, light and dark themes, answered, clarify and invalid-key states, feedback recorded, no console or CSP errors.
+- **Fixes found while checking:** the logo squashed when the tagline wrapped on phones; wrapped example chips were centred. `HEAD /` returned 405, which uptime checkers would read as down; it now returns 200.
+- **Interview angle:** "In an LLM app the model is an untrusted input source like a user form: escape its output, and back that up with a CSP so a mistake can't become script execution."
+
 ---
 
 ## Template for new entries

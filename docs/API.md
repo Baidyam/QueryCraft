@@ -53,6 +53,24 @@ curl -s http://127.0.0.1:8000/v1/ask \
 Asking the same question again (case, spacing and trailing `?` ignored) returns
 `"cached": true`, `"cost_usd": 0.0` in under a millisecond, and is still audited.
 
+## Web UI
+
+`http://127.0.0.1:8000/` serves a small web app from the same process: ask box,
+example questions, the answer, the result table, the SQL (with copy), the
+assumptions the model made, thumbs up/down, and this session's questions.
+
+![QueryCraft web UI](images/web-ui.jpg)
+
+* Plain HTML, CSS and JavaScript in `src/querycraft/api/static/`: no build step, no dependencies.
+* The API key is entered once and kept in the tab's `sessionStorage` (gone when the tab closes).
+* Model and database output is untrusted: it is only written with `textContent`, never
+  parsed as HTML. A unit test fails if `innerHTML`, `insertAdjacentHTML`, `document.write`
+  or `eval(` appear in the script.
+* The page is served with a strict Content-Security-Policy (`script-src 'self'`, no inline
+  code, nothing from other origins, `frame-ancestors 'none'`), so even an injection could
+  not run a script or be framed for clickjacking.
+* Light and dark themes follow the system setting; the layout works on phones.
+
 ## Endpoints
 
 | Method | Path | Auth | What it does |
@@ -62,6 +80,7 @@ Asking the same question again (case, spacing and trailing `?` ignored) returns
 | GET | `/v1/queries/{id}` | key | one of **your own** past questions from the audit trail (others' are 404, not 403: no id probing) |
 | GET | `/healthz` | none | the process is up (for liveness probes) |
 | GET | `/readyz` | none | reader DB, audit DB and Redis reachable, else 503 (for readiness probes) |
+| GET | `/` | none | the web UI (it asks for a key) |
 | GET | `/docs` | none | OpenAPI UI |
 
 `status` is `answered`, `clarify` (see `clarifying_question`), `refused` (unsafe
@@ -123,7 +142,6 @@ persistence and evicts least-recently-used keys when full.
 
 ## Not done yet (rest of Phase D)
 
-* Web UI.
 * Deploy to a host with staging and production, secrets in the platform's store.
 * Spend ledger in the database instead of a file, so several instances share one budget.
 * Connection pooling (each request opens its connections today; fine at demo scale).

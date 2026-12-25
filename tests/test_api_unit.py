@@ -261,3 +261,37 @@ def test_json_values() -> None:
     assert _json_value(Decimal("1.5")) == 1.5
     assert _json_value(date(2018, 1, 2)) == "2018-01-02"
     assert _json_value(b"\x01") == "01"
+
+
+# ---------------------------------------------------------------------- UI
+def test_ui_is_served_with_a_strict_content_security_policy() -> None:
+    c, _ = client()
+    with c:
+        page = c.get("/")
+        js = c.get("/static/app.js")
+        assert c.head("/").status_code == 200
+        health = c.get("/healthz")
+    assert page.status_code == 200 and "QueryCraft" in page.text
+    csp = page.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert "unsafe-inline" not in csp
+    assert page.headers["x-frame-options"] == "DENY"
+    assert js.status_code == 200 and "content-security-policy" in js.headers
+    assert "content-security-policy" not in health.headers  # /docs needs its CDN
+    assert health.headers["x-content-type-options"] == "nosniff"
+
+
+def test_ui_never_writes_untrusted_text_as_html() -> None:
+    from querycraft.api.app import STATIC_DIR
+
+    js = (STATIC_DIR / "app.js").read_text()
+    html = (STATIC_DIR / "index.html").read_text()
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert sink not in js, sink
+    assert "<script>" not in html and "style=" not in html  # CSP blocks inline code
+
+
+def test_answers_are_not_cached_by_browsers_or_proxies() -> None:
+    c, _ = client()
+    with c:
+        assert ask(c).headers["cache-control"] == "no-store"

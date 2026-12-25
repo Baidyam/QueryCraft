@@ -119,7 +119,7 @@ A typical question costs about $0.001–0.002.
 ```bash
 make migrate                                                   # once: creates the API key tables
 uv run querycraft keys create --user alice --name laptop       # prints the key once
-make serve                                                     # http://127.0.0.1:8000/docs
+make serve                                                     # UI at http://127.0.0.1:8000/, API docs at /docs
 curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
   -H 'content-type: application/json' -d '{"question": "Which 3 states have the most customers?"}'
 ```
@@ -127,6 +127,10 @@ curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
 API keys (only hashes stored), per-key rate limits, per-user daily budgets, an answer cache
 (a repeated question costs $0 and returns in under a millisecond), and every request in the
 audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
+
+The same server hosts a small web UI at `/`: answer, result table, SQL, assumptions and thumbs up/down.
+
+![QueryCraft web UI](docs/images/web-ui.jpg)
 
 ### Audit, debugging, traces and dashboards
 
@@ -259,6 +263,6 @@ is a small derived subset used only for automated tests.
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
 - [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
-- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers (done); web UI, deploy (next)
+- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers, web UI (done); deploy (next)
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

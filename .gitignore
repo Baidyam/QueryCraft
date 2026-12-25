@@ -21,3 +21,6 @@ dist/
 .idea/
 .vscode/
 .querycraft/
+
+# Local Claude Code / preview config
+.claude/

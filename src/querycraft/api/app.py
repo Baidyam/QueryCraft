@@ -24,11 +24,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from querycraft import __version__
@@ -40,6 +42,22 @@ from querycraft.config import Settings
 from querycraft.pipeline import AskResult, QueryEngine
 
 log = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+# The UI's pages: no inline scripts or styles, nothing loaded from other
+# origins, not frameable. (Not applied to /docs, which loads Swagger from a CDN.)
+UI_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+    "X-Frame-Options": "DENY",
+}
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 # ------------------------------------------------------------------ schemas
@@ -294,6 +312,23 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         description="Ask questions about the Olist e-commerce data in plain language.",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers.update(UI_HEADERS)
+        if path.startswith("/v1/"):
+            response.headers["Cache-Control"] = "no-store"  # answers are per user
+        return response
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+    def ui() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
