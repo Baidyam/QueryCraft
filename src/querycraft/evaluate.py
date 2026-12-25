@@ -337,7 +337,9 @@ def gate(
        nothing about this code, and the PR must include a fresh run.
     2. Its accuracy must be at least `min_accuracy`.
     3. It must not drop more than `max_drop` below the baseline branch's
-       latest full run.
+       latest full run on the same eval set. Scores on different question sets
+       are not comparable, so a changed eval set skips this check (the change
+       itself is reviewed in the pull request).
     """
     full = [h for h in history if not h.get("subset")]
     if not full:
@@ -353,7 +355,11 @@ def gate(
     acc = float(latest.get("accuracy") or 0.0)
     if acc < min_accuracy:
         problems.append(f"accuracy {acc:.1%} is below the minimum {min_accuracy:.1%}")
-    base_full = [h for h in (baseline or []) if not h.get("subset")]
+    base_full = [
+        h
+        for h in (baseline or [])
+        if not h.get("subset") and h.get("questions_hash") == latest.get("questions_hash")
+    ]
     if base_full:
         base = float(base_full[-1].get("accuracy") or 0.0)
         if acc < base - max_drop:

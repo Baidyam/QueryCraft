@@ -53,3 +53,5 @@ pitfalls:
     note: "Category names are Portuguese unless joined to category_translation."
   - id: sparse_edge_months
     note: "Data runs Sep 2016 to Oct 2018, but 2016 (329 orders, none in Nov) and Sep-Oct 2018 (20 orders) are nearly empty. Never use them as a growth baseline: for growth within a year, the first month has no previous value (NULL)."
+  - id: city_names_repeat
+    note: "163 city names exist in more than one state (e.g. 'bonito' is in BA, MS, PA and PE). When grouping or ranking by city, group by city and state and show both, so same-name cities are not merged. A question naming one well-known city can be answered directly."

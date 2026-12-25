@@ -154,30 +154,42 @@ If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to
 
 165 questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard` (= `querycraft eval`); `--repeat 3` asks every question 3 times to measure flakiness. Spend is counted against the budget cap. **Every run is kept**: `eval/results/runs/`, one line per run in `eval/results/history.jsonl`, and in the audit database for the Grafana accuracy chart.
 
-**Baseline run `481a5496` (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`, 165 questions × 3 attempts): 95.2% accuracy.**
+**Latest run `4e56e4b5` (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`, 165 questions × 3 attempts): 97.2% accuracy.**
 
 | | |
 |---|---|
-| Accuracy | **95.2%** (471 / 495 attempts) |
-| Questions passing all 3 attempts | **151 / 165** |
-| Flaky (passed some attempts, failed others) | 10 |
-| Failed all 3 attempts | 4: q095, q114, q141 (gold SQL artifacts, see below), q158 (answered instead of asking which city) |
-| Cost | **$0.26** for 495 attempts, about **$0.0005 per attempt** (2 LLM calls each) |
-| Latency per attempt | median 4.0 s, p95 9.1 s (almost all of it LLM time) |
-| Self-repairs | 10 |
+| Accuracy | **97.2%** (481 / 495 attempts) |
+| Questions passing all 3 attempts | **155 / 165** |
+| Flaky (passed some attempts, failed others) | 9 |
+| Failed all 3 attempts | 1: q155 (should ask a clarifying question, answered instead) |
+| Cost | **$0.27** for 495 attempts, about **$0.0005 per attempt** (2 LLM calls each) |
+| Latency per attempt | median 4.2 s, p95 9.5 s (almost all of it LLM time) |
+| Self-repairs | 7 |
 
 | Difficulty | Accuracy |
 |---|---|
-| easy (45) | 135 / 135 = **100%** |
-| medium (59) | 171 / 177 = 96.6% |
-| hard (48) | 130 / 144 = 90.3% |
-| ambiguous: clarify + refuse (13) | 35 / 39 = 89.7% (all 18 refuse attempts passed, including the prompt injection) |
+| easy (46) | 138 / 138 = **100%** |
+| medium (59) | 176 / 177 = 99.4% |
+| hard (48) | 134 / 144 = 93.1% |
+| ambiguous: clarify + refuse (12) | 33 / 36 = 91.7% (all 18 refuse attempts passed, including the prompt injection) |
 
-Weakest topics (accuracy by tag): `review_fanout` 80%, `needs_clarification` 81%, `case_when` 84%, `customers` 88%, `payment_fanout` 89%. All per-tag numbers are in [eval/results/latest.json](eval/results/latest.json).
+Weakest topics (accuracy by tag): `review_fanout` 73%, `cohort` 83%, `needs_clarification` 83%, `payment_fanout` 89%, `order_items_fanout` 91%. All per-tag numbers are in [eval/results/latest.json](eval/results/latest.json).
+
+**Model comparison** (same 165 questions, prompt and glossary; Mistral run `efce7a85`, 1 attempt, no backup model):
+
+| | `openai/gpt-5.6-luna` (primary) | `mistralai/mistral-small-2603` (backup) |
+|---|---|---|
+| Accuracy | **97.2%** | 65.5% |
+| Hard questions | 93.1% | 47.9% |
+| Clarify + refuse | 91.7% | 100% |
+| Cost per attempt | ~$0.0005 | ~$0.0003 |
+| Median latency | 4.2 s | **2.7 s** |
+
+Mistral is faster and cheaper but wrong on a third of the questions: it applies the "valid orders" filter to questions about all orders (16 misses), sums payments as revenue against the glossary (6), and falls into fan-out joins and the `customer_id` trap. GPT stays primary; Mistral stays the backup, because a 65% answer for a few minutes of outage beats an error page. Safety does not depend on the model: both refused every unsafe request.
 
 **Read this honestly.**
-- Three of the four "always failed" questions are scoring artifacts, not wrong answers: the model returned the right numbers in a different shape (quarters as dates instead of 1–4 in q095, one row per year instead of one column per year in q114, different bucket label text in q141). Their gold SQL will drop the label columns in the next run (engineering log entry 36). Counting them as correct, accuracy would be about 97%.
-- Flaky questions are the useful signal: same question, same prompt, different SQL. They cluster on fan-out joins (reviews, payments) and CASE bucketing, which is where the glossary and examples need work.
+- The first baseline (`481a5496`, 95.2%) had four questions failing every attempt. Three were answer-key artifacts: the model returned the right numbers with different label columns (q095, q114, q141). Their gold SQL now checks only the numbers. q158 ("Which city has the most customers?") was reclassified from clarify to answerable, and the glossary gained a `city_names_repeat` pitfall (engineering log entries 36–37).
+- Flaky questions are the useful signal: same question, same prompt, different SQL. They cluster on review fan-out joins and cohort questions, where the glossary and examples need work.
 - 165 questions on one dataset is still a small benchmark; read the number with a few points of uncertainty.
 
 **Run history** (`querycraft eval-history`). The first six runs used the original 15 questions:
@@ -191,6 +203,8 @@ Weakest topics (accuracy by tag): `review_fanout` 80%, `needs_clarification` 81%
 | `cd169a2a` | 15/15 | – | AOV definition; q011 grades only the averages it asks for; plain-text answers (passed without a repair, so it didn't test the real fix) |
 | `f23c7bdc` | 15/15 | – | glossary: `order_items_fanout` pitfall, the real cause of the q007 miss |
 | `481a5496` | 95.2% (151/165 ×3) | 14 questions, 10 flaky | eval set grown to 165 questions; 3 attempts each |
+| `efce7a85` | 65.5% (108/165 ×1) | 57 | model comparison: Mistral Small as the only model |
+| `4e56e4b5` | 97.2% (155/165 ×3) | 10 questions, 9 flaky | gold label fixes (q095, q114, q141), q158 answerable, `city_names_repeat` pitfall |
 
 The first three runs were recorded before run storage existed and were imported from saved results (run fingerprints are partly unknown, see each file's `notes`). One earlier run was lost to an overwritten file, which is why runs are now append-only.
 
@@ -229,6 +243,7 @@ is a small derived subset used only for automated tests.
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
-- [ ] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate (done); 165-question baseline 95.2% (done); model comparison (next)
+- [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
+- [ ] Phase D: serving: FastAPI, API keys, rate limits, cache, web UI, deploy
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

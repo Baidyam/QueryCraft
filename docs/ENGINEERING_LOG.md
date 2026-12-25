@@ -300,6 +300,15 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** reading the predicted SQL, answer and gold for every always-failing question in `eval/results/latest.json`.
 - **Interview angle:** "Before trusting a failure, check whether the test is right. Three of four hard failures were the benchmark's fault, which is why every run keeps the predicted SQL, not only pass/fail."
 
+### 37. Second baseline 97.2%, a model comparison, and a gate comparing apples to oranges
+- **Changes before the run:** gold SQL of q095, q114, q141 returns only the numbers (labels are free); q158 is answerable (the largest city is unambiguous: sao paulo, SP); glossary pitfall `city_names_repeat` (163 city names exist in more than one state). Before paying for a run, the old predictions were re-executed against the new gold: all 12 attempts pass, so the fix accepts answers that were right and nothing else changed.
+- **Result:** run `4e56e4b5`: 97.2% (481/495), 155/165 pass every attempt, 9 flaky, only q155 fails every attempt. $0.27.
+- **Model comparison:** Mistral Small as the only model (run `efce7a85`, 1 attempt): 65.5%, 47.9% on hard questions, 2.7 s median vs 4.2 s. Its misses: applying the valid-orders filter to questions about all orders (16), payments summed as revenue (6), fan-out joins, the `customer_id` trap, 5 questions with no working SQL after 3 repairs. GPT stays primary, Mistral backup.
+- **Gate bug found:** CI compares the run against the latest run on `main`, which was 100% on the old 15 questions. 97.2% passed only because the drop (2.8 points) was under the 3-point limit: scores on different question sets were being compared.
+- **Fix:** the drop check compares only runs with the same `questions_hash`; a changed eval set skips it (the change is reviewed in the PR). Unit test `test_gate_compares_only_runs_on_the_same_eval_set` fails on the old code.
+- **Still open:** q041 numbers weekdays 1-7 in gold; Mistral used 0-6 with correct percentages. Same label artifact as entry 36, fixed with the next paid run.
+- **Interview angle:** "A regression gate is only as good as its baseline: comparing scores across different test sets is meaningless, and it nearly passed by luck."
+
 ---
 
 ## Template for new entries
