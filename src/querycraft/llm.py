@@ -28,15 +28,20 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
 import openai
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from querycraft import tracing
 from querycraft.config import ConfigError, Settings
+from querycraft.redact import redact
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -167,6 +172,43 @@ class Usage:
         self.models += [m for m in other.models if m not in self.models]
 
 
+@dataclass
+class LLMCall:
+    """One HTTP call to a model, successful or not (stored in audit.llm_calls)."""
+
+    kind: str  # "sql" (draft / repair) or "answer"
+    model: str
+    ok: bool
+    started_at: datetime
+    error: str | None = None
+    finish_reason: str | None = None
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+
+
+_call_log: ContextVar[list[LLMCall] | None] = ContextVar("querycraft_llm_calls", default=None)
+
+
+@contextmanager
+def record_llm_calls() -> Iterator[list[LLMCall]]:
+    """Collect every LLM call made inside this block (one question)."""
+    calls: list[LLMCall] = []
+    token = _call_log.set(calls)
+    try:
+        yield calls
+    finally:
+        _call_log.reset(token)
+
+
+def _log_call(call: LLMCall) -> None:
+    calls = _call_log.get()
+    if calls is not None:
+        calls.append(call)
+
+
 def price_for(settings: Settings, model: str) -> tuple[float, float, float]:
     if settings.llm_provider in LOCAL_PROVIDERS:
         return (0.0, 0.0, 0.0)
@@ -266,7 +308,8 @@ class SqlGenerator(Protocol):
 
 
 ANSWER_SYSTEM = (
-    "You explain query results to a business user in 1-3 plain sentences. "
+    "You explain query results to a business user in 1-3 plain sentences of plain text "
+    "(no markdown, no bullet points). "
     "State the key numbers with units (BRL, %, days). Do not mention SQL, tables "
     "or columns. If the result is empty, say so. If rows were truncated, say the "
     "answer covers the first rows only."
@@ -309,8 +352,78 @@ class OpenAICompatibleClient:
 
     # -------------------------------------------------------------- transport
     def _complete(
-        self, model: str, messages: list[dict[str, Any]], **extra: Any
+        self, model: str, messages: list[dict[str, Any]], kind: str, **extra: Any
     ) -> tuple[Any, Usage]:
+        """One model call, recorded in the call log and traced as a generation."""
+        with tracing.tracer().start_as_current_span(f"llm.{kind}") as span:
+            span.set_attribute("langfuse.observation.type", "generation")
+            span.set_attribute("gen_ai.system", self.settings.llm_provider)
+            span.set_attribute("gen_ai.request.model", model)
+            span.set_attribute(
+                "langfuse.observation.input", tracing.as_json(self._redact_messages(messages))
+            )
+            started = datetime.now(UTC)
+            t0 = time.perf_counter()
+            try:
+                raw, usage = self._send(model, messages, **extra)
+            except BudgetExceededError:
+                raise  # nothing was sent
+            except Exception as e:  # recorded, then re-raised unchanged
+                _log_call(
+                    LLMCall(
+                        kind,
+                        model,
+                        ok=False,
+                        started_at=started,
+                        error=str(e)[:2000],
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    )
+                )
+                tracing.mark_error(span, str(e)[:500])
+                raise
+            finish = raw.choices[0].finish_reason if raw.choices else None
+            _log_call(
+                LLMCall(
+                    kind,
+                    model,
+                    ok=True,
+                    started_at=started,
+                    finish_reason=finish,
+                    input_tokens=usage.input_tokens,
+                    cached_tokens=usage.cache_read_tokens,
+                    output_tokens=usage.output_tokens,
+                    cost_usd=usage.cost_usd,
+                    latency_ms=usage.latency_ms,
+                )
+            )
+            content = (raw.choices[0].message.content or "") if raw.choices else ""
+            span.set_attribute("gen_ai.response.model", getattr(raw, "model", None) or model)
+            span.set_attribute("gen_ai.response.finish_reasons", [finish or ""])
+            span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
+            span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
+            span.set_attribute(
+                "langfuse.observation.usage_details",
+                tracing.as_json(
+                    {
+                        "input": usage.input_tokens - usage.cache_read_tokens,
+                        "input_cached_tokens": usage.cache_read_tokens,
+                        "output": usage.output_tokens,
+                    }
+                ),
+            )
+            span.set_attribute(
+                "langfuse.observation.cost_details", tracing.as_json({"total": usage.cost_usd})
+            )
+            span.set_attribute("langfuse.observation.output", self._maybe_redact(content) or "")
+            return raw, usage
+
+    def _maybe_redact(self, text: str | None) -> str | None:
+        return redact(text) if self.settings.audit_redact_pii else text
+
+    def _redact_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**m, "content": self._maybe_redact(str(m.get("content", "")))} for m in messages]
+
+    def _send(self, model: str, messages: list[dict[str, Any]], **extra: Any) -> tuple[Any, Usage]:
         self.ledger.check()
         kwargs: dict[str, Any] = {
             "model": model,
@@ -394,7 +507,7 @@ class OpenAICompatibleClient:
         def attempt(model: str) -> Generation:
             last_error = "no response"
             for n in (1, 2):  # one retry on malformed output, per model
-                raw, usage = self._complete(model, messages, response_format=response_format)
+                raw, usage = self._complete(model, messages, "sql", response_format=response_format)
                 spent.add(usage)
                 if not raw.choices:
                     last_error = "no choices returned"
@@ -439,7 +552,7 @@ class OpenAICompatibleClient:
         spent = Usage()
 
         def attempt(model: str) -> tuple[str, Usage]:
-            raw, usage = self._complete(model, messages)
+            raw, usage = self._complete(model, messages, "answer")
             spent.add(usage)
             text = (raw.choices[0].message.content or "").strip() if raw.choices else ""
             if not text:

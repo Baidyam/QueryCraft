@@ -1,0 +1,309 @@
+{
+  "run": {
+    "id": "361010e1-5317-4dfc-aece-73fa88057abe",
+    "started_at": "2026-12-25T04:41:00+00:00",
+    "finished_at": "2026-12-25T04:41:00+00:00",
+    "git_sha": "699d21b",
+    "git_dirty": true,
+    "llm_provider": "openrouter",
+    "primary_model": "openai/gpt-5.6-luna",
+    "prompt_hash": "unknown",
+    "glossary_hash": "unknown",
+    "questions_file": "eval/seed_questions.jsonl",
+    "questions_hash": "00a93305563b",
+    "total": 15,
+    "passed": 14,
+    "cost_usd": 0.00913147,
+    "avg_latency_ms": 4965.3,
+    "p50_latency_ms": 4557.3,
+    "repairs": 0,
+    "notes": "imported: after sparse_edge_months pitfall; q011 counted reviewed orders (ENGINEERING_LOG 28)"
+  },
+  "results": [
+    {
+      "id": "q001",
+      "difficulty": "easy",
+      "question": "How many orders are in the dataset?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00072115,
+      "latency_ms": 1704.8,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT COUNT(*) AS orders FROM orders;",
+      "answer": "There are 99,441 orders in the dataset.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q002",
+      "difficulty": "easy",
+      "question": "How many unique customers have placed an order?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00019193,
+      "latency_ms": 2058.2,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT COUNT(DISTINCT c.customer_unique_id) AS unique_customers\nFROM orders o\nJOIN customers c ON c.customer_id = o.customer_id;",
+      "answer": "96,096 unique customers have placed an order.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q003",
+      "difficulty": "easy",
+      "question": "Which 5 states have the most customers?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00049593,
+      "latency_ms": 5364.9,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT customer_state AS state, COUNT(DISTINCT customer_unique_id) AS customers\nFROM customers\nGROUP BY customer_state\nORDER BY customers DESC, state\nLIMIT 5;",
+      "answer": "The 5 states with the most customers are SP (40,302), RJ (12,384), MG (11,259), RS (5,277), and PR (4,882).",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q004",
+      "difficulty": "easy",
+      "question": "What is the total payment value by payment type?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00040298,
+      "latency_ms": 4557.3,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT payment_type, ROUND(SUM(payment_value), 2) AS total_payment_value FROM order_payments GROUP BY payment_type ORDER BY total_payment_value DESC;",
+      "answer": "Total payment value by payment type:\n\n- Credit card: **BRL 12,542,084.19**\n- Boleto: **BRL 2,869,361.27**\n- Voucher: **BRL 379,436.87**\n- Debit card: **BRL 217,989.79**\n- Not defined: **BRL 0.00**",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q005",
+      "difficulty": "medium",
+      "question": "How many orders were placed each month in 2017?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00036868,
+      "latency_ms": 2524.0,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT date_trunc('month', order_purchase_timestamp)::date AS month, COUNT(*) AS orders FROM orders WHERE order_purchase_timestamp >= '2017-01-01' AND order_purchase_timestamp < '2018-01-01' GROUP BY 1 ORDER BY 1;",
+      "answer": "Orders placed by month in 2017:\n\n- January: 800 orders\n- February: 1,780 orders\n- March: 2,682 orders\n- April: 2,404 orders\n- May: 3,700 orders\n- June: 3,245 orders\n- July: 4,026 orders\n- August: 4,331 orders\n- September: 4,285 orders\n- October: 4,631 orders\n- November: 7,544 orders\n- December: 5,673 orders",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q006",
+      "difficulty": "medium",
+      "question": "What are the top 10 product categories by revenue? Use English names.",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00073143,
+      "latency_ms": 5514.4,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT COALESCE(t.product_category_name_english, p.product_category_name, 'unknown') AS category, ROUND(SUM(oi.price), 2) AS revenue FROM order_items oi JOIN orders o ON o.order_id = oi.order_id JOIN products p ON p.product_id = oi.product_id LEFT JOIN category_translation t ON t.product_category_name = p.product_category_name WHERE o.order_status NOT IN ('canceled', 'unavailable') GROUP BY COALESCE(t.product_category_name_english, p.product_category_name, 'unknown') ORDER BY revenue DESC LIMIT 10;",
+      "answer": "The top 10 product categories by revenue are: **Health & Beauty** (BRL 1,255,695.13), **Watches & Gifts** (BRL 1,198,185.21), **Bed, Bath & Table** (BRL 1,035,964.06), **Sports & Leisure** (BRL 979,740.92), and **Computers & Accessories** (BRL 904,322.02).  \nThey are followed by **Furniture & Decor** (BRL 727,465.05), **Housewares** (BRL 626,825.80), **Cool Stuff** (BRL 620,770.49), **Auto** (BRL 586,585.73), and **Garden Tools** (BRL 481,009.94).",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q007",
+      "difficulty": "medium",
+      "question": "What is the average order value?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00047993,
+      "latency_ms": 4691.2,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "WITH valid_orders AS (SELECT order_id FROM orders WHERE order_status NOT IN ('canceled', 'unavailable')), revenue AS (SELECT vo.order_id, COALESCE(SUM(oi.price), 0) AS order_revenue FROM valid_orders vo LEFT JOIN order_items oi ON oi.order_id = vo.order_id GROUP BY vo.order_id) SELECT ROUND(SUM(order_revenue) / NULLIF(COUNT(*), 0), 2) AS average_order_value FROM revenue;",
+      "answer": "The average order value is **BRL 137.41**.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q008",
+      "difficulty": "medium",
+      "question": "What is the average delivery time in days for each customer state, slowest first?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00071113,
+      "latency_ms": 6057.4,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT c.customer_state AS state, ROUND(AVG(EXTRACT(EPOCH FROM (o.order_delivered_customer_date - o.order_purchase_timestamp)) / 86400)::numeric, 2) AS avg_delivery_days FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL GROUP BY c.customer_state ORDER BY avg_delivery_days DESC;",
+      "answer": "Average delivery time, from slowest to fastest: RR 29.39 days, AP 27.19, AM 26.43, AL 24.54, PA 23.77, MA 21.57, SE 21.52, CE 21.27, AC 21.04, PB 20.43, PI 19.46, RO 19.37, BA 19.34, RN 19.28, PE 18.45, MT 18.06, TO 17.66, ES 15.79, MS 15.62, GO 15.61, RJ 15.31, RS 15.30, SC 14.95, DF 12.97, MG 12.01, PR 11.99, and SP 8.76 days.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q009",
+      "difficulty": "easy",
+      "question": "Which installment count is most common for credit card payments?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00045563,
+      "latency_ms": 4307.2,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT payment_installments AS installment_count, COUNT(*) AS payment_count\nFROM order_payments\nWHERE payment_type = 'credit_card'\n  AND payment_installments IS NOT NULL\nGROUP BY payment_installments\nORDER BY payment_count DESC, installment_count ASC\nLIMIT 1;",
+      "answer": "Single-installment payments are the most common, with 25,455 credit card payments.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q010",
+      "difficulty": "hard",
+      "question": "What percentage of delivered orders arrived late?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00045853,
+      "latency_ms": 4067.5,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE order_delivered_customer_date::date > order_estimated_delivery_date::date) / NULLIF(COUNT(*), 0), 2) AS late_delivery_pct FROM orders WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL;",
+      "answer": "6.77% of delivered orders arrived late.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q011",
+      "difficulty": "hard",
+      "question": "How does the average review score compare between late and on-time deliveries?",
+      "status": "answered",
+      "passed": false,
+      "repairs": 0,
+      "cost_usd": 0.00083758,
+      "latency_ms": 7218.9,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "WITH review_by_order AS (SELECT order_id, AVG(review_score) AS avg_review_score FROM order_reviews GROUP BY order_id), delivery_reviews AS (SELECT CASE WHEN o.order_delivered_customer_date::date > o.order_estimated_delivery_date::date THEN 'late' ELSE 'on_time' END AS delivery_status, r.avg_review_score FROM orders o JOIN review_by_order r ON r.order_id = o.order_id WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL) SELECT delivery_status, ROUND(AVG(avg_review_score), 2) AS avg_review_score, COUNT(*) AS reviewed_orders FROM delivery_reviews GROUP BY delivery_status ORDER BY CASE WHEN delivery_status = 'late' THEN 1 ELSE 2 END;",
+      "answer": "Late deliveries had an average review score of 2.27, compared with 4.29 for on-time deliveries. This is a difference of 2.02 points, based on 6,381 late and 89,443 on-time reviewed orders.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q012",
+      "difficulty": "hard",
+      "question": "What share of customers are repeat customers?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00041603,
+      "latency_ms": 3731.2,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "WITH customer_orders AS (SELECT c.customer_unique_id, COUNT(*) AS valid_orders FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.order_status NOT IN ('canceled', 'unavailable') GROUP BY c.customer_unique_id) SELECT COUNT(*) FILTER (WHERE valid_orders > 1) AS repeat_customers, COUNT(*) AS total_customers, ROUND(100.0 * COUNT(*) FILTER (WHERE valid_orders > 1) / NULLIF(COUNT(*), 0), 2) AS repeat_customer_share_pct FROM customer_orders;",
+      "answer": "Repeat customers account for **3.04%** of all customers: **2,888 out of 94,990 customers**.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q013",
+      "difficulty": "hard",
+      "question": "Who are the top 10 sellers by revenue, and what is each one's average review score?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00170503,
+      "latency_ms": 12788.5,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "WITH seller_revenue AS (SELECT oi.seller_id, SUM(oi.price) AS revenue FROM order_items oi JOIN orders o ON o.order_id = oi.order_id WHERE o.order_status NOT IN ('canceled', 'unavailable') GROUP BY oi.seller_id), order_review_scores AS (SELECT r.order_id, AVG(r.review_score) AS review_score FROM order_reviews r GROUP BY r.order_id), seller_reviews AS (SELECT so.seller_id, AVG(ors.review_score) AS avg_review_score FROM (SELECT DISTINCT oi.seller_id, oi.order_id FROM order_items oi JOIN orders o ON o.order_id = oi.order_id WHERE o.order_status NOT IN ('canceled', 'unavailable')) so JOIN order_review_scores ors ON ors.order_id = so.order_id GROUP BY so.seller_id) SELECT sr.seller_id, s.seller_city, s.seller_state, ROUND(sr.revenue, 2) AS revenue, ROUND(srev.avg_review_score, 2) AS avg_review_score FROM seller_revenue sr JOIN sellers s ON s.seller_id = sr.seller_id LEFT JOIN seller_reviews srev ON srev.seller_id = sr.seller_id ORDER BY sr.revenue DESC, sr.seller_id LIMIT 10;",
+      "answer": "The top 10 sellers by revenue are: 4869f7a5 (Guariba-SP) \u2014 BRL 229,237.63, score 4.14; 53243585 (Lauro de Freitas-BA) \u2014 BRL 222,776.05, 4.13; 4a3ca931 (Ibitinga-SP) \u2014 BRL 200,326.12, 3.83; fa1c13f2 (Sumar\u00e9-SP) \u2014 BRL 192,842.13, 4.34; and 7c67e144 (Itaquaquecetuba-SP) \u2014 BRL 187,923.89, 3.49.  \nThe remaining sellers are 7e93a43e (Barueri-SP) \u2014 BRL 172,583.88, 4.25; da8622b1 (Piracicaba-SP) \u2014 BRL 160,236.57, 4.17; 7a67c85e (S\u00e3o Paulo-SP) \u2014 BRL 141,715.54, 4.24; 1025f0e2 (S\u00e3o Paulo-SP) \u2014 BRL 138,968.55, 3.99; and 955fee92 (S\u00e3o Paulo-SP) \u2014 BRL 135,159.70, 4.16.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q014",
+      "difficulty": "hard",
+      "question": "What was the month-over-month revenue growth in 2017?",
+      "status": "answered",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00098133,
+      "latency_ms": 7345.5,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": "WITH months AS (\n    SELECT generate_series('2017-01-01'::date, '2017-12-01'::date, '1 month'::interval)::date AS month\n), monthly_revenue AS (\n    SELECT\n        date_trunc('month', o.order_purchase_timestamp)::date AS month,\n        SUM(oi.price) AS revenue\n    FROM orders o\n    JOIN order_items oi ON oi.order_id = o.order_id\n    WHERE o.order_status NOT IN ('canceled', 'unavailable')\n      AND o.order_purchase_timestamp >= '2017-01-01'\n      AND o.order_purchase_timestamp < '2018-01-01'\n    GROUP BY 1\n), with_previous AS (\n    SELECT\n        m.month,\n        COALESCE(r.revenue, 0)::numeric AS revenue,\n        LAG(COALESCE(r.revenue, 0)::numeric) OVER (ORDER BY m.month) AS previous_revenue\n    FROM months m\n    LEFT JOIN monthly_revenue r ON r.month = m.month\n)\nSELECT\n    month,\n    ROUND(revenue, 2) AS revenue,\n    ROUND(((revenue - previous_revenue) / NULLIF(previous_revenue, 0) * 100), 2) AS mom_growth_pct\nFROM with_previous\nORDER BY month;",
+      "answer": "Month-over-month revenue growth in 2017 was: February 103.97%, March 50.37%, April -3.94%, May 42.20%, June -14.56%, July 14.51%, August 15.43%, September 9.36%, October 6.24%, November 52.06%, and December -26.07%. January has no growth rate because it is the first month shown.",
+      "clarifying_question": null,
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    },
+    {
+      "id": "q015",
+      "difficulty": "ambiguous",
+      "question": "Show me the best sellers.",
+      "status": "clarify",
+      "passed": true,
+      "repairs": 0,
+      "cost_usd": 0.00017418,
+      "latency_ms": 2548.4,
+      "models": [
+        "openai/gpt-5.6-luna"
+      ],
+      "sql": null,
+      "answer": null,
+      "clarifying_question": "Should \u201cbest sellers\u201d mean sellers (merchants) or products, ranked by revenue, units sold, or another metric\u2014and how many should I show?",
+      "error": null,
+      "query_id": null,
+      "trace_id": null
+    }
+  ]
+}

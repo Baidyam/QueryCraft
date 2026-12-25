@@ -208,6 +208,63 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** the final run passed 15/15 for $0.0089, a median of 4.2 s per question, and 1 successful self-repair. Results are in `eval/results/seed_scorecard.json` and summarized in the README. Total spend for all runs was about $0.04 of the $5 budget.
 - **Interview angle:** "The first live run found a data-quality trap, not a code bug: the SQL was correct and the answer was absurd. Context about the data (sparse months, exact definitions) mattered more than the prompt wording. Because results vary from run to run, one 15/15 proves little, which is why the next phase is a large eval with repeated runs."
 
+## Phase C1: observability (2026-12-25)
+
+### 29. One run lost to an overwrite: why every question and run is now stored
+- **Symptom:** after four live runs, only the last one existed. The scorecard script overwrote `seed_scorecard.json` each time, two runs survived only in temporary files, and run 3 was gone. Nothing recorded who asked what in `querycraft ask`.
+- **Root cause:** results were treated as output, not as records. There was no store for questions, no history of runs, and no link between a log line, an answer and its trace.
+- **Fix:**
+  - An audit database, `querycraft_audit`, created by versioned migrations (`querycraft db migrate`). One transaction per question writes `audit.queries`, `audit.sql_attempts` and `audit.llm_calls`. Feedback goes to its own table, so question rows are never modified.
+  - Least privilege: the app role can only INSERT and SELECT (append-only), Grafana can only SELECT in read-only transactions, and the model's role `text2sql_reader` cannot connect at all. A prompt-injected query can't read other users' questions, even if the guard failed.
+  - Every row stores git sha, prompt hash, glossary hash and model, so any answer can be reproduced.
+  - Eval runs are append-only files (`eval/results/runs/`, `history.jsonl`) plus `audit.eval_runs`. `querycraft eval-diff` shows fixed and broken questions and which fingerprints changed. The surviving runs were imported, with their unknowns marked.
+  - Personal data is redacted before storage, and `audit-prune` (admin only) enforces 90-day retention.
+- **Verified by:** integration tests for idempotent migrations, every privilege wall (reader can't connect; app can't UPDATE, DELETE, DROP or read the data DB; Grafana can't INSERT), full recording of answered, repaired, clarified and guard-blocked questions, redaction, fail-open on a dead audit DB, feedback, retention, and eval-run storage. Unit tests cover run history and diff.
+- **Interview angle:** "Audit logs are records, not output: append-only by database privilege, not by convention. The role that runs model-written SQL can't even connect to them, and every row carries the code and prompt fingerprints needed to reproduce it."
+
+### 30. Tracing with OpenTelemetry, exported to Langfuse
+- **Requirement:** step-by-step traces of each question for debugging, viewable in Langfuse Cloud (free tier, chosen over self-hosting 6 containers).
+- **Design:**
+  - The code only uses OpenTelemetry. Spans: `ask` → `llm.sql` (generation: model, tokens incl. cached, cost) → `sql.execute` (SQL, rows, or rejection stage) → repair → `llm.answer`. Langfuse is just the OTLP endpoint (`/api/public/otel/v1/traces`); a different backend is a different exporter.
+  - A small span processor copies user, session, tags, environment, release and prompt version onto every span, because Langfuse can only filter on attributes that every span carries.
+  - A tracer provider is always installed, so every question has a real trace id even with no exporter. The id is stored in the audit row and the log line, so database, logs and traces join on it.
+  - Export is batched in the background and flushed on CLI exit, so a tracing outage can't slow down or break an answer. Failed model calls and rejected SQL are marked `ERROR`, so failover and repairs show on the timeline.
+  - The same redaction as the audit trail runs before export.
+- **Verified by:** unit tests with an in-memory exporter: generation attributes, usage and cost JSON, attributes propagated to every span, redacted input, failed calls marked `ERROR`, and both Langfuse auth header schemes. Live export waits for the Langfuse keys.
+- **Interview angle:** "Instrument with the standard, export to the vendor. And make the trace id the join key across logs, the database and the trace UI."
+
+### 31. Grafana: dashboards and alerts as code, tested in CI
+- **Design:** Grafana is provisioned entirely from files: the data source (the `grafana_reader` role), the dashboard JSON (health, traffic, latency, cost, failover, debugging tables, eval accuracy) and 6 alert rules with runbook notes. `allowUiUpdates: false`, so the repo is the source of truth.
+- **Bug 1: an alert title showed "LLM spend above  in 24 h".** Grafana substitutes environment variables in provisioning files, so `$1` became an empty string. Amounts are now written as "1 USD", and the rules file must contain no `$`.
+- **Bug 2: dashboard SQL is only checked when someone opens the panel.** A typo would just show an empty chart. An integration test now expands Grafana's macros (`$__timeFilter`, `$__timeGroupAlias`, variables) and runs all 21 dashboard and alert queries as `grafana_reader` against a freshly migrated database.
+- **Verified by:** the data source health check reports "Database Connection OK", all 6 rules are healthy, and an end-to-end alert test (6 synthetic failed questions, deleted afterwards) took "High failure rate" to `pending` within 20 seconds.
+- **Interview angle:** "Dashboards and alerts are code: reviewed in PRs, provisioned read-only, and their queries tested in CI, so a broken panel fails the build instead of failing silently at 3 a.m."
+
+### 32. The audit trail paid for itself in the first hour
+- **Symptom:** the first eval run on the new system scored 13/15 with the **same** prompt and glossary hashes as the previous 15/15 run. `eval-diff` showed q007 and q011 broken, with only the git sha changed (no code that affects answers).
+- **Debugged with `querycraft show`:**
+  - **q007 (average order value):** the first SQL failed on Postgres (`must appear in the GROUP BY clause`) and was repaired. The repaired SQL joined `order_items` and divided revenue by `COUNT(*)`, which counted **112,109 item rows instead of 98,199 orders** (BRL 120.37 instead of 137.42). That is a join fan-out introduced by the repair. My first reading blamed the AOV definition (orders without items); checking the counts showed only 8 such orders, far too few to explain a 12% gap.
+  - **q011:** the averages were identical (2.27 vs 4.29). The model counted reviewed orders while the gold SQL counts reviews: a column the question never asked for.
+  - Answers also came back with `**bold**` markdown.
+- **Fix:**
+  - New glossary pitfall `order_items_fanout`: after joining `order_items`, `COUNT(*)` counts items; use `COUNT(DISTINCT order_id)`. The AOV definition also now says "valid orders that have at least one item", which matches the gold SQL.
+  - The q011 gold SQL grades only the averages (don't grade what wasn't asked).
+  - The answer prompt asks for plain text.
+  - The prompt hash now also covers the answer prompt, so any prompt edit shows up in run diffs.
+- **Lesson inside the lesson:** the first rerun scored 15/15 *before* the real fix, only because that run happened to need no repair. A passing run doesn't prove a diagnosis; checking the numbers does.
+- **Verified by:** row counts in the database (98,207 valid orders, 98,199 with items, 112,109 joined item rows), then two more runs at 15/15. `eval-diff` lists the fixed questions and the changed fingerprints (prompt, glossary, questions file).
+- **Interview angle:** "Same inputs, different score: that's model variance, and you can't see it without run history. Per-question records turned a 13/15 into two concrete fixes in minutes."
+
+### 33. Incident: an API key printed by a debugging command
+- **Symptom:** while testing Grafana, a shell command loaded `.env` with `. ./.env`. The shell printed the OpenRouter API key in an error message, so it appeared in a terminal transcript.
+- **Root cause:** `.env` contained `OPENROUTER_API_KEY= sk-or-...`, with a space after `=`. Python's dotenv trims the space, so the app worked; a POSIX shell treats it as "set the variable to empty, then run the command `sk-or-...`", and echoes the command name in the error.
+- **Fix:**
+  - Removed the stray space.
+  - Rule: never `source` a `.env` in a shell; read secrets only inside the program (pydantic `SecretStr`, `dotenv_values`) and never print them.
+  - The key should be rotated, because it appeared in a transcript.
+- **Verified by:** a structure-only check of `.env` (line numbers, names, value lengths; no values).
+- **Interview angle:** "Secrets leak through tooling, not code: a shell, a debug print, an error message. Treat a leaked key as compromised and rotate it; prevention is never handling secrets outside the process that needs them."
+
 ---
 
 ## Template for new entries

@@ -1,0 +1,41 @@
+# Observability stack, layered on top of the main compose file:
+#   make observability-up
+#   (= docker compose -f docker-compose.yml -f observability/compose.yaml up -d --wait grafana)
+# Kept separate so the main stack (and CI) never needs Grafana's secrets.
+# Paths below are relative to the project directory (where docker-compose.yml is).
+
+services:
+  # Dashboards and alerts on the audit database
+  # http://localhost:3001  (user admin, password GRAFANA_ADMIN_PASSWORD from .env)
+  grafana:
+    image: grafana/grafana-oss:13.0.2
+    container_name: querycraft-grafana
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"   # only the bundled Postgres plugin is used
+      # Read by provisioning/datasources/querycraft.yaml
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Set GRAFANA_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  grafana-data:

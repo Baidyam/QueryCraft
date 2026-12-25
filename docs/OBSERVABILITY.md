@@ -1,0 +1,220 @@
+# Observability: audit trail, traces, eval runs, dashboards and alerts
+
+Every question is stored so it can be audited and debugged later, every eval run
+is kept, and the system's health is visible on a dashboard with alerts. This
+page explains what is recorded, where, and how to use it.
+
+```mermaid
+flowchart LR
+  Q[Question] --> E[QueryEngine.ask]
+  E -->|one transaction| A[(Audit DB<br/>querycraft_audit)]
+  E -->|OpenTelemetry spans, OTLP| L[Langfuse Cloud<br/>traces]
+  E -->|JSON log lines| G[stderr / log shipper]
+  A -->|SELECT-only role| GF[Grafana<br/>dashboard + alerts]
+  EV[querycraft eval] --> E
+  EV --> F[eval/results/<br/>runs + history.jsonl]
+  EV --> A
+```
+
+One id ties everything together: each question gets a **query id** (audit row)
+and a **trace id** (Langfuse). Both are printed by `querycraft ask`, stored in
+the audit row, and included in the `ask finished` log line.
+
+## 1. What each tool is for
+
+| Need | Where | Why there |
+|---|---|---|
+| **Audit**: who asked what, when, what SQL ran, what answer they got | Postgres `audit` schema (`querycraft_audit` database) | Durable, queryable with SQL, append-only by privilege, under our control. The system of record. |
+| **Debugging one question**: every SQL attempt, rejection reason, LLM call, tokens, cost, timings | `querycraft show <id>` (audit DB) + the Langfuse trace | `show` works offline; Langfuse adds the full prompts and model outputs on a timeline. |
+| **Traces**: step-by-step timing of each question | Langfuse (via OpenTelemetry) | Purpose-built LLM trace viewer: generations with model, tokens, cost; filter by user, session, release, prompt version. |
+| **Metrics and alerts**: rates, latency, cost, failover, eval accuracy | Grafana on the audit DB | Dashboards and alert rules are code in this repo; no extra metrics pipeline needed at this scale. |
+| **Eval history**: did a change make things better or worse? | `eval/results/` (in git) + `audit.eval_runs` | Files are reviewable in pull requests; the database feeds the Grafana accuracy chart. |
+| **Logs**: what the process did | JSON lines on stderr (`LOG_FORMAT=json`) | Ship to any aggregator; each line carries query and trace ids. |
+
+## 2. The audit trail
+
+Created by `querycraft db migrate` (`make migrate`), which is safe to run any
+number of times. Migrations are numbered SQL files in
+`src/querycraft/migrations/`, applied in order and recorded in
+`public.schema_migrations`.
+
+| Table | One row per | Key columns |
+|---|---|---|
+| `audit.queries` | question | id, trace_id, created_at, source (cli / eval / api), user_id, session_id, question, status, answer, final_sql, error, columns, result_preview (first 50 rows), row_count, repairs, tokens, cost_usd, models, latency_ms, timings, **app_version, git_sha, primary_model, prompt_hash, glossary_hash** |
+| `audit.sql_attempts` | SQL draft | n, sql, stage (guard / cost / execute, NULL = ran), error |
+| `audit.llm_calls` | HTTP call to a model, including failed and failed-over calls | kind (sql / answer), model, ok, error, finish_reason, tokens, cost_usd, latency_ms |
+| `audit.feedback` | thumbs up/down | rating (+1 / -1), note, user_id |
+| `audit.eval_runs`, `audit.eval_results` | eval run, question in a run | score, cost, fingerprints; link to the question's `audit.queries` row |
+
+**Reproducibility.** `git_sha`, `prompt_hash` (instructions, schema, glossary,
+examples and the answer prompt), `glossary_hash` and `primary_model` are stored
+with every row. For any answer you can tell exactly which code, prompt and
+business definitions produced it.
+
+### Who can do what (least privilege)
+
+| Role | Audit database | Olist data |
+|---|---|---|
+| `text2sql_reader` (runs model-written SQL) | **cannot connect** | SELECT only |
+| `querycraft_app` (the application) | INSERT + SELECT only: **append-only**, no UPDATE, DELETE or DDL | cannot connect |
+| `grafana_reader` | SELECT only, read-only transactions, 10 s timeout | cannot connect |
+| admin | migrations, retention (`querycraft audit-prune`) | loader |
+
+A model-written query can never read other people's questions: the guard only
+allows the 9 data tables, *and* the role it runs as cannot even connect to the
+audit database. Feedback goes in its own table, so question rows are never
+modified. Integration tests check every one of these walls.
+
+### Privacy and retention
+
+* `AUDIT_REDACT_PII=true` (default) masks emails, phone numbers, CPF/CNPJ and
+  card-like numbers in questions, SQL, answers and errors **before** they are
+  stored or sent to Langfuse. The question still goes to the LLM as typed.
+* `querycraft audit-prune` (admin) deletes questions older than
+  `AUDIT_RETENTION_DAYS` (default 90); attempts, calls and feedback cascade.
+* Secrets are never logged (`SecretStr`), and Langfuse receives no API keys or
+  database URLs.
+
+### Failure policy: fail open, loudly
+
+If the audit database is down, the user still gets the answer. The write
+failure is logged as `audit write failed` with the query id, and
+`querycraft ask` prints `NOT recorded`. A system that must never answer
+unrecorded (for example, regulated data) would switch this to fail closed: one
+`if` in `QueryEngine._audit`.
+
+## 3. Debugging a question
+
+```bash
+uv run querycraft history                     # recent questions
+uv run querycraft history --status failed     # only failures
+uv run querycraft show 5ece4c48               # id prefix, like git
+uv run querycraft show 5ece4c48 --json        # everything, machine-readable
+uv run querycraft feedback 5ece4c48 down --note "should exclude orders without items"
+```
+
+`show` prints the question, answer, status, cost, timings, versions, the trace
+id (with a Langfuse link when `LANGFUSE_PROJECT_ID` is set), **every SQL attempt
+with the reason it was rejected**, and every LLM call with model, tokens, cost
+and latency. Example, from a real eval run (ENGINEERING_LOG entry 32):
+
+```
+question  What is the average order value?
+status    answered  repairs=1  rows=1
+-- SQL attempt 1 (REJECTED at execute: column "r.total_revenue" must appear in the GROUP BY clause ...)
+-- SQL attempt 2 (ok)
+-- LLM calls
+  1. sql    openai/gpt-5.6-luna   ok   in=2566 out=321 $0.000443 2983.4 ms
+  2. sql    openai/gpt-5.6-luna   ok   in=2798 out=224 $0.000379 2287.8 ms   <- repair turn
+  3. answer openai/gpt-5.6-luna   ok   in=102  out=18  $0.000042  742.1 ms
+```
+
+## 4. Traces (OpenTelemetry → Langfuse)
+
+```
+ask                     question in; status, answer, SQL out
+├─ llm.sql              generation: model, messages, tokens (incl. cached), cost
+├─ sql.execute          the SQL; rows returned, or rejected by guard / cost / Postgres
+├─ llm.sql              repair turn (only if the SQL failed)
+├─ sql.execute
+└─ llm.answer           generation: rows -> plain-language answer
+```
+
+* The code speaks only **OpenTelemetry**. Langfuse is just the OTLP endpoint
+  (`{LANGFUSE_HOST}/api/public/otel/v1/traces`). Moving to Grafana Tempo,
+  Honeycomb or Datadog means changing the exporter, not the instrumentation.
+* User, session, tags (source, provider), environment, release (git sha) and
+  version (prompt hash) are copied onto **every** span, so Langfuse can filter
+  on them.
+* Failed model calls and rejected SQL are spans with level `ERROR`, so failover
+  and repairs are visible on the timeline.
+* Spans are exported in the background (batched) and flushed when the CLI exits.
+  A tracing outage never slows down or breaks an answer.
+* With no Langfuse keys, traces stay local: trace ids are still generated and
+  stored, so nothing else changes.
+
+**Setup (Langfuse Cloud, free tier):** sign up at https://cloud.langfuse.com
+(EU) or https://us.cloud.langfuse.com (US), create a project, open
+*Settings → API keys*, and put the keys in `.env`:
+
+```
+LANGFUSE_HOST=https://cloud.langfuse.com
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_PROJECT_ID=...        # from the project URL; enables trace links
+```
+
+Questions, SQL and answers (after redaction) are then stored on Langfuse's
+servers. To keep everything local, self-host Langfuse with its Docker Compose
+file and point `LANGFUSE_HOST` at it: no code changes.
+
+## 5. Eval runs: every run is kept
+
+```bash
+make scorecard                          # = querycraft eval (about $0.01 for 15 questions)
+uv run querycraft eval --notes "new AOV definition"
+uv run querycraft eval-history          # one line per run
+uv run querycraft eval-diff             # previous vs latest: fixed / broken, what changed
+uv run querycraft eval-diff ceea7297 cd169a2a
+```
+
+| File | Content |
+|---|---|
+| `eval/results/runs/<time>_<id>.json` | the full run: fingerprints (git sha, prompt, glossary, questions file), and every question's status, SQL, answer, cost, latency, query id and trace id |
+| `eval/results/history.jsonl` | one summary line per run, append-only: score, by difficulty, failed ids, cost, latency |
+| `eval/results/latest.json` | copy of the newest run |
+
+Runs are committed with the change they measure, so a pull request shows its
+effect on accuracy. `eval-diff` exits with 1 if any question broke, which is the
+hook for a CI regression gate.
+
+## 6. Grafana: dashboard and alerts
+
+```bash
+make migrate              # once: audit database + grafana_reader role
+make observability-up     # http://localhost:3001  (admin / GRAFANA_ADMIN_PASSWORD in .env)
+```
+
+Everything is provisioned from `observability/grafana/`. There is no clicking:
+the data source, the dashboard JSON and the alert rules are files reviewed like
+code, and the UI cannot edit them.
+
+**Dashboard "QueryCraft: questions, latency, cost, failures"**
+* Health: questions, answered rate, p95 latency, LLM cost, budget used, calls on
+  backup or failed
+* Over time: questions by status, latency p50/p95, cost per interval, LLM calls
+  by model and outcome (failover shows up here)
+* Debugging: recent failed, refused or repaired questions (with ids and trace
+  ids), why SQL drafts were rejected, negative feedback
+* Evaluation: accuracy per run, run table with fingerprints
+
+**Alert rules** (`provisioning/alerting/querycraft-rules.yaml`, evaluated every minute):
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| High failure rate | > 20% of questions failed in 15 min (min 5) for 5 min | critical |
+| Slow answers | p95 latency > 20 s over 15 min, for 10 min | warning |
+| Primary model failing | > 30% of LLM calls failed or used the backup in 15 min (min 5) | warning |
+| LLM spend above 1 USD in 24 h | recorded spend in the last 24 h > 1 USD | warning |
+| LLM budget 80% used | all-time recorded spend > 4 USD (of 5) | critical |
+| Eval accuracy below 90% | latest eval run < 90% | warning |
+
+Each alert has a runbook annotation that says what to check first. Firing alerts
+show under *Alerting → Alert rules*. To get notified, add a contact point
+(Slack, email, Discord, webhook) in Grafana, or provision one next to the rules.
+
+**Tested in CI:** every dashboard and alert query runs against a freshly
+migrated audit database as `grafana_reader`, so a broken panel query fails the
+build. The alert path was also tested end to end: 6 synthetic failures took the
+failure-rate rule to `pending` within 20 seconds.
+
+## 7. What a larger deployment would add
+
+* **Prometheus metrics** from the Phase D API (`/metrics`): request counters
+  and latency histograms at full traffic, without querying the audit table.
+* A **separate audit cluster** (or managed database) with backups and
+  point-in-time recovery; here it is a separate database in the same container.
+* **Log shipping** (Loki, Elasticsearch or a cloud logging service) for the
+  JSON logs, joined to traces by trace id.
+* **Production feedback → eval set**: thumbs-down answers reviewed weekly and
+  added to the eval questions.
