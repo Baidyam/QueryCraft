@@ -291,6 +291,15 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** unit tests for each gate case (stale fingerprint, low accuracy, drop vs baseline, subset runs ignored). Locally the gate failed as designed right after the questions changed: `questions_hash is 6b5e2546920e but the code has 3ecd550029bf`.
 - **Interview angle:** "The expensive, noisy step runs once, on purpose, and its result is committed and reviewed. CI only checks that the committed evidence matches the code and didn't get worse."
 
+### 36. Baseline: 95.2%, and three "failures" that were the eval's fault
+- **Result:** run `481a5496`, 165 questions × 3 attempts: 95.2% accuracy (471/495), 151 questions passed every attempt, 10 flaky, 4 failed every attempt. Cost $0.26, median 4.0 s per attempt.
+- **Symptom:** q095, q114 and q141 failed all three attempts, but the answers were right.
+- **Root cause:** the scorer requires every gold column to match a predicted column. These gold queries had label columns the model has no reason to reproduce exactly: quarter as `1..4` (model: `2017-01-01`), one column per year (model: one row per year and type, also correct), bucket labels `1_on_time_or_early` (model: `on time or early`).
+- **Fix (next paid run):** gold keeps only the numbers, in order, or uses the long format a model naturally writes. Not changed in this commit, because changing a question changes the questions fingerprint and the gate would need another full run; the baseline is committed as measured.
+- **Real misses:** q158 ("Which city has the most customers?") was answered instead of clarified on all attempts; the flaky ones cluster on review and payment fan-out and CASE bucketing.
+- **Verified by:** reading the predicted SQL, answer and gold for every always-failing question in `eval/results/latest.json`.
+- **Interview angle:** "Before trusting a failure, check whether the test is right. Three of four hard failures were the benchmark's fault, which is why every run keeps the predicted SQL, not only pass/fail."
+
 ---
 
 ## Template for new entries
