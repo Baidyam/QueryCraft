@@ -18,6 +18,7 @@ Evaluation (every run is kept)
   eval            run the eval set end to end and score it (spends LLM budget)
   eval-history    one line per past run
   eval-diff A B   what changed between two runs (ids, 'latest', 'previous')
+  eval-gate       CI check (no LLM): latest run matches the code, is accurate, no regression
 
 Exit codes: 0 success, 1 check failed, 2 configuration or input error, 3 budget reached.
 """
@@ -40,7 +41,7 @@ from querycraft.semantic import load_examples, load_glossary
 
 log = logging.getLogger("querycraft")
 
-DEFAULT_EVAL = Path("eval/seed_questions.jsonl")
+DEFAULT_EVAL = Path("eval/questions.jsonl")
 DEFAULT_GLOSSARY = Path("semantic/glossary.yaml")
 DEFAULT_EXAMPLES = Path("semantic/examples.jsonl")
 
@@ -260,13 +261,60 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     from querycraft.pipeline import build_engine
 
     settings = get_settings()
-    out = run_eval(build_engine(settings), settings, args.eval, notes=args.notes)
+    only = set(args.only.split(",")) if args.only else None
+    out = run_eval(
+        build_engine(settings),
+        settings,
+        args.eval,
+        notes=args.notes,
+        repeat=args.repeat,
+        workers=args.workers,
+        only=only,
+    )
     run = out["run"]
     print(
-        f"\n{run['passed']}/{run['total']} passed, ${run['cost_usd']:.4f}, "
-        f"run {run['id'][:8]} saved to eval/results/"
+        f"\naccuracy {run['accuracy']:.1%} over {run['repeats']} attempt(s) per question; "
+        f"{run['passed']}/{run['total']} passed every attempt; {run['flaky']} flaky; "
+        f"${run['cost_usd']:.4f}; run {run['id'][:8]} saved to eval/results/"
     )
+    print(
+        "by difficulty: "
+        + ", ".join(f"{k} {v['passed']}/{v['attempts']}" for k, v in run["by_difficulty"].items())
+    )
+    weak = [(k, v) for k, v in run["by_tag"].items() if v["rate"] < 1.0]
+    if weak:
+        print(
+            "tags below 100%: "
+            + ", ".join(
+                f"{k} {v['rate']:.0%}" for k, v in sorted(weak, key=lambda kv: kv[1]["rate"])
+            )
+        )
     return 0 if run["passed"] == run["total"] or not args.strict else 1
+
+
+def _cmd_eval_gate(args: argparse.Namespace) -> int:
+    import json
+
+    from querycraft.evaluate import gate, load_history
+    from querycraft.pipeline import current_fingerprints
+
+    settings = get_settings()
+    current = current_fingerprints(settings.require_reader_url(), questions_path=str(args.eval))
+    baseline = None
+    if args.baseline and args.baseline.exists() and args.baseline.stat().st_size:
+        baseline = [json.loads(x) for x in args.baseline.read_text().splitlines() if x.strip()]
+    problems = gate(
+        current,
+        load_history(),
+        baseline,
+        min_accuracy=args.min_accuracy,
+        max_drop=args.max_drop,
+    )
+    for p in problems:
+        log.error("eval gate: %s", p)
+    if not problems:
+        log.info("eval gate passed", extra=current)
+    return 1 if problems else 0
 
 
 def _cmd_eval_history(args: argparse.Namespace) -> int:
@@ -276,7 +324,9 @@ def _cmd_eval_history(args: argparse.Namespace) -> int:
     for h in rows[-args.limit :]:
         failed = ",".join(h["failed"]) or "-"
         print(
-            f"{h['id'][:8]}  {h['started_at'][:16]}  {h['score']:>6}  ${h['cost_usd']:.4f}  "
+            f"{h['id'][:8]}  {h['started_at'][:16]}  {h['score']:>7}  "
+            f"acc={float(h.get('accuracy') or 0):6.1%} x{h.get('repeats', 1)}  "
+            f"${h['cost_usd']:.4f}  "
             f"git={h['git_sha'][:7]}  prompt={h['prompt_hash']}  glossary={h['glossary_hash']}  "
             f"failed={failed}" + (f"  ({h['notes']})" if h.get("notes") else "")
         )
@@ -373,7 +423,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval", type=Path, default=DEFAULT_EVAL)
     p.add_argument("--notes", help="free-text note stored with the run")
     p.add_argument("--strict", action="store_true", help="exit 1 unless every question passes")
+    p.add_argument("--repeat", type=int, default=1, help="ask each question N times")
+    p.add_argument("--workers", type=int, default=4, help="questions asked in parallel")
+    p.add_argument("--only", help="comma-separated question ids (a subset run)")
     p.set_defaults(func=_cmd_eval)
+
+    p = sub.add_parser("eval-gate", help="CI: latest run is current, accurate, no regression")
+    p.add_argument("--eval", type=Path, default=DEFAULT_EVAL)
+    p.add_argument("--baseline", type=Path, help="history.jsonl from the base branch")
+    p.add_argument("--min-accuracy", type=float, default=0.80)
+    p.add_argument("--max-drop", type=float, default=0.03)
+    p.set_defaults(func=_cmd_eval_gate)
 
     p = sub.add_parser("eval-history", help="one line per past eval run")
     p.add_argument("--limit", type=int, default=20)

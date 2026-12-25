@@ -153,8 +153,10 @@ file and point `LANGFUSE_HOST` at it: no code changes.
 ## 5. Eval runs: every run is kept
 
 ```bash
-make scorecard                          # = querycraft eval (about $0.01 for 15 questions)
+make scorecard                          # = querycraft eval: 165 questions, 4 in parallel
 uv run querycraft eval --notes "new AOV definition"
+uv run querycraft eval --repeat 3       # every question 3 times: measures flakiness
+uv run querycraft eval --only q007,q014 # a subset, for debugging (ignored by the gate)
 uv run querycraft eval-history          # one line per run
 uv run querycraft eval-diff             # previous vs latest: fixed / broken, what changed
 uv run querycraft eval-diff ceea7297 cd169a2a
@@ -167,8 +169,19 @@ uv run querycraft eval-diff ceea7297 cd169a2a
 | `eval/results/latest.json` | copy of the newest run |
 
 Runs are committed with the change they measure, so a pull request shows its
-effect on accuracy. `eval-diff` exits with 1 if any question broke, which is the
-hook for a CI regression gate.
+effect on accuracy. `eval-diff` exits with 1 if any question broke.
+
+**Metrics.** With `--repeat N` each question is asked N times. *Accuracy* is passed
+attempts / all attempts; a question *passes* only if every attempt passed; it is
+*flaky* if some attempts passed and some failed. Each run also breaks accuracy down
+by difficulty and by tag (pitfall), so a regression points at a topic.
+
+**CI regression gate** (`querycraft eval-gate`, no LLM calls, so CI needs no API key):
+1. The latest committed full run must match the current code: prompt, glossary and
+   question-file fingerprints. Change any of them and CI fails until you run
+   `make scorecard` and commit `eval/results/`.
+2. Its accuracy must be at least 80% (`--min-accuracy`).
+3. It may not drop more than 3 points below the latest run on `main` (`--max-drop`).
 
 ## 6. Grafana: dashboard and alerts
 

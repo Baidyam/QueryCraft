@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -242,6 +243,9 @@ def usage_from_response(
     return Usage(inp, out, cached, 0, 1, round(cost, 9), round(latency_ms, 1), models)
 
 
+_LEDGER_LOCK = threading.Lock()
+
+
 class SpendLedger:
     """Running total of LLM spend, persisted to a small JSON file.
 
@@ -267,6 +271,12 @@ class SpendLedger:
             )
 
     def record(self, model: str, usage: Usage) -> None:
+        # One lock per process: parallel eval workers share the ledger file, and
+        # an unlocked read-modify-write would lose increments.
+        with _LEDGER_LOCK:
+            self._record(model, usage)
+
+    def _record(self, model: str, usage: Usage) -> None:
         data: dict[str, Any] = json.loads(self.path.read_text()) if self.path.exists() else {}
         data["total_usd"] = round(float(data.get("total_usd", 0.0)) + usage.cost_usd, 9)
         data["calls"] = int(data.get("calls", 0)) + usage.calls

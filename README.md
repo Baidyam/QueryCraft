@@ -42,7 +42,7 @@ sql/
   02_readonly_role.sh read-only role; password from READER_PASSWORD env var
 semantic/glossary.yaml     business definitions and known pitfalls
 semantic/examples.jsonl    few-shot examples (kept disjoint from the eval set)
-eval/seed_questions.jsonl  eval questions tagged by difficulty and pitfall
+eval/questions.jsonl       165 eval questions tagged by difficulty and pitfall
 eval/results/              every eval run (runs/*.json), history.jsonl, latest.json
 observability/grafana/     Grafana data source, dashboard JSON and alert rules (provisioned as code)
 tests/                     unit + integration tests; fixtures/olist_sample = small CI dataset
@@ -196,7 +196,7 @@ The first three runs were recorded before run storage existed and were imported 
 
 **How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior, for example a clarifying question.
 
-**Read this honestly.** 15 questions is a smoke test, not a benchmark. Across 6 runs the score went 14, 14, 15, 13, 15, 15, and run `d1799270` dropped two questions with no change at all. LLM output varies from run to run, which is why the next phase adds 150+ questions, repeated runs per question and a CI regression gate. The full per-question output (SQL, answer, cost, latency, query and trace ids) is in [eval/results/latest.json](eval/results/latest.json).
+**Read this honestly.** 15 questions is a smoke test, not a benchmark. Across 6 runs the score went 14, 14, 15, 13, 15, 15, and run `d1799270` dropped two questions with no change at all. LLM output varies from run to run, which is why Phase C2 grew the set to 165 questions (answer, clarify and refuse), added repeated runs per question with a flakiness count, and a CI gate that fails when the committed run is stale or accuracy drops. The 165-question baseline is the next run. The full per-question output (SQL, answer, cost, latency, query and trace ids) is in [eval/results/latest.json](eval/results/latest.json).
 
 ## Development
 
@@ -231,6 +231,6 @@ is a small derived subset used only for automated tests.
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
-- [ ] Phase C2: eval at scale: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
+- [ ] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate (done); live 165-question baseline and model comparison (next)
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

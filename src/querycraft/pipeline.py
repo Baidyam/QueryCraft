@@ -87,6 +87,40 @@ class AskResult:
 ConnFactory = Callable[[], psycopg.Connection[Any]]
 
 
+def prompt_fingerprint(stable_prefix: str) -> str:
+    """Hash of everything the model is told: SQL prompt prefix + answer prompt."""
+    return fingerprint(stable_prefix + "\n" + ANSWER_SYSTEM)
+
+
+def current_fingerprints(
+    reader_url: str,
+    *,
+    glossary_path: str = "semantic/glossary.yaml",
+    examples_path: str = "semantic/examples.jsonl",
+    questions_path: str = "eval/questions.jsonl",
+) -> dict[str, str]:
+    """Fingerprints of the current code, computed without any LLM (for the CI gate)."""
+    from pathlib import Path
+
+    from querycraft.catalog import load_catalog
+    from querycraft.db import connect
+    from querycraft.runinfo import file_fingerprint
+    from querycraft.semantic import load_examples, load_glossary
+
+    with connect(reader_url) as conn:
+        catalog = load_catalog(conn)
+    prompts = PromptBuilder(
+        catalog=catalog,
+        glossary=load_glossary(Path(glossary_path)),
+        examples=load_examples(Path(examples_path)),
+    )
+    return {
+        "prompt_hash": prompt_fingerprint(prompts.stable_prefix()),
+        "glossary_hash": file_fingerprint(glossary_path),
+        "questions_hash": file_fingerprint(questions_path),
+    }
+
+
 class QueryEngine:
     def __init__(
         self,
@@ -111,7 +145,7 @@ class QueryEngine:
             git_sha=git_sha(),
             llm_provider=settings.llm_provider,
             primary_model=getattr(generator, "model", type(generator).__name__),
-            prompt_hash=fingerprint(self._prefix + "\n" + ANSWER_SYSTEM),
+            prompt_hash=prompt_fingerprint(self._prefix),
             glossary_hash=glossary_hash,
         )
 

@@ -245,26 +245,35 @@ def prune(settings: Settings, days: int) -> int:
 
 # --------------------------------------------------------------------- eval runs
 def record_eval_run(url: str, run: dict[str, Any], results: list[dict[str, Any]]) -> None:
+    row = {
+        "repeats": 1,
+        "accuracy": None,
+        "flaky": 0,
+        **{k: v for k, v in run.items() if not isinstance(v, dict | list) or k == "subset"},
+    }
     with psycopg.connect(url, connect_timeout=5) as conn, conn.transaction():
         conn.execute(
             "INSERT INTO audit.eval_runs (id, started_at, finished_at, git_sha, git_dirty,"
             " llm_provider, primary_model, prompt_hash, glossary_hash, questions_file,"
-            " questions_hash, total, passed, cost_usd, avg_latency_ms, repairs, notes)"
+            " questions_hash, total, passed, cost_usd, avg_latency_ms, repairs, notes,"
+            " repeats, accuracy, flaky)"
             " VALUES (%(id)s, %(started_at)s, %(finished_at)s, %(git_sha)s, %(git_dirty)s,"
             " %(llm_provider)s, %(primary_model)s, %(prompt_hash)s, %(glossary_hash)s,"
             " %(questions_file)s, %(questions_hash)s, %(total)s, %(passed)s, %(cost_usd)s,"
-            " %(avg_latency_ms)s, %(repairs)s, %(notes)s)",
-            run,
+            " %(avg_latency_ms)s, %(repairs)s, %(notes)s, %(repeats)s, %(accuracy)s, %(flaky)s)",
+            row,
         )
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO audit.eval_results (run_id, question_id, difficulty, passed,"
-                " status, query_id) VALUES (%s, %s, %s, %s, %s, %s)",
+                "INSERT INTO audit.eval_results (run_id, question_id, attempt, difficulty,"
+                " tags, passed, status, query_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 [
                     (
                         run["id"],
                         r["id"],
+                        r.get("attempt", 1),
                         r["difficulty"],
+                        r.get("tags", []),
                         r["passed"],
                         r["status"],
                         r["query_id"],

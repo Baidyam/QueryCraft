@@ -171,7 +171,7 @@ groups:
               editorMode: code
               format: table
               rawQuery: true
-              rawSql: "SELECT 100.0 * passed / total AS value FROM audit.eval_runs ORDER BY started_at DESC LIMIT 1"
+              rawSql: "SELECT 100.0 * coalesce(accuracy, passed::numeric / total) AS value FROM audit.eval_runs ORDER BY started_at DESC LIMIT 1"
           - refId: C
             datasourceUid: __expr__
             model:
@@ -184,7 +184,7 @@ groups:
         execErrState: Error
         for: 0s
         annotations:
-          summary: "The latest eval run scored below 90%."
+          summary: "The latest eval run scored below 90% (share of passed attempts)."
           runbook: "Run `querycraft eval-diff` to see which questions broke and what changed (git, prompt, glossary)."
         labels:
           severity: warning
