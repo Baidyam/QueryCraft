@@ -230,7 +230,8 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - A tracer provider is always installed, so every question has a real trace id even with no exporter. The id is stored in the audit row and the log line, so database, logs and traces join on it.
   - Export is batched in the background and flushed on CLI exit, so a tracing outage can't slow down or break an answer. Failed model calls and rejected SQL are marked `ERROR`, so failover and repairs show on the timeline.
   - The same redaction as the audit trail runs before export.
-- **Verified by:** unit tests with an in-memory exporter: generation attributes, usage and cost JSON, attributes propagated to every span, redacted input, failed calls marked `ERROR`, and both Langfuse auth header schemes. Live export waits for the Langfuse keys.
+- **Verified by:** unit tests with an in-memory exporter: generation attributes, usage and cost JSON, attributes propagated to every span, redacted input, failed calls marked `ERROR`, and both Langfuse auth header schemes. Live: Langfuse Cloud (US region) accepts our OTLP requests (HTTP 200), and `querycraft ask` prints a clickable trace link.
+- **Least privilege, checked live:** the Langfuse key uses the **Application** role (send traces only). Reading traces with it returns 403 (`traces:read` required), so a leaked key can't be used to read anyone's questions. Langfuse's old `GET /api/public/traces/{id}` endpoint was also removed in November 2026; reads now go through `/api/public/v2/observations`.
 - **Interview angle:** "Instrument with the standard, export to the vendor. And make the trace id the join key across logs, the database and the trace UI."
 
 ### 31. Grafana: dashboards and alerts as code, tested in CI

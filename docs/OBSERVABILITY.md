@@ -134,12 +134,14 @@ ask                     question in; status, answer, SQL out
   stored, so nothing else changes.
 
 **Setup (Langfuse Cloud, free tier):** sign up at https://cloud.langfuse.com
-(EU) or https://us.cloud.langfuse.com (US), create a project, open
-*Settings → API keys*, and put the keys in `.env`:
+(EU) or https://us.cloud.langfuse.com (US; keys only work in their own region),
+open *Project Settings → API Keys → Create new API key*, and choose the
+**Application** permission (send traces, nothing else: a leaked key cannot read
+traces). Put the values in `.env`, with no space after `=`:
 
 ```
-LANGFUSE_HOST=https://cloud.langfuse.com
-LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_HOST=https://us.cloud.langfuse.com   # or https://cloud.langfuse.com (EU)
+LANGFUSE_PUBLIC_KEY=pk-lf-...   # leave empty if Langfuse gave you only a secret key
 LANGFUSE_SECRET_KEY=sk-lf-...
 LANGFUSE_PROJECT_ID=...        # from the project URL; enables trace links
 ```
