@@ -56,6 +56,7 @@ from querycraft.apikeys import ApiKey, KeyStore
 from querycraft.audit import RequestContext
 from querycraft.config import Settings
 from querycraft.pipeline import AskResult, QueryEngine
+from querycraft.pools import Connector, Pools
 
 log = logging.getLogger(__name__)
 
@@ -132,18 +133,18 @@ class Queries(Protocol):
 
 
 class AuditQueries:
-    def __init__(self, url: str) -> None:
-        self.url = url
+    def __init__(self, target: str | Connector) -> None:
+        self.target = target  # app-role URL, or the app pool's connector
 
     def get(self, query_id: str) -> dict[str, Any] | None:
         from querycraft.audit import get_query
 
-        return get_query(self.url, query_id)
+        return get_query(self.target, query_id)
 
     def add_feedback(self, query_id: str, *, user_id: str, rating: int, note: str | None) -> None:
         from querycraft.audit import add_feedback
 
-        add_feedback(self.url, query_id, user_id=user_id, rating=rating, note=note)
+        add_feedback(self.target, query_id, user_id=user_id, rating=rating, note=note)
 
 
 @dataclass
@@ -155,25 +156,33 @@ class Services:
     limiter: RateLimiter
     cache: AnswerCache | None
     checks: dict[str, Callable[[], None]] = field(default_factory=dict)
+    pools: Pools | None = None  # closed on shutdown
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Services:
-        import psycopg
-
         from querycraft.pipeline import build_engine
 
-        app_url = settings.require_app_url()  # keys and the audit trail live there
-        reader_url = settings.require_reader_url()
-        engine = build_engine(settings)
+        settings.require_app_url()  # keys, the audit trail and the spend ledger live there
+        pools = Pools.from_settings(settings)
+        try:
+            engine = build_engine(settings, pools=pools)
+        except Exception:
+            pools.close()
+            raise
 
-        def db_check(url: str) -> Callable[[], None]:
+        def db_check(connector: Connector) -> Callable[[], None]:
+            # Through the pool: proves the database is reachable AND that this
+            # instance can still get a connection (a saturated pool is not ready).
             def check() -> None:
-                with psycopg.connect(url, connect_timeout=3) as conn:
+                with connector() as conn:
                     conn.execute("SELECT 1")
 
             return check
 
-        checks = {"reader_db": db_check(reader_url), "audit_db": db_check(app_url)}
+        checks = {
+            "reader_db": db_check(pools.reader.connection),
+            "audit_db": db_check(pools.app.connection),
+        }
         limiter: RateLimiter
         cache: AnswerCache | None
         if settings.redis_url is not None:
@@ -196,11 +205,12 @@ class Services:
         return cls(
             settings=settings,
             engine=engine,
-            keys=KeyStore(app_url, cache_seconds=settings.api_key_cache_seconds),
-            queries=AuditQueries(app_url),
+            keys=KeyStore(pools.app.connection, cache_seconds=settings.api_key_cache_seconds),
+            queries=AuditQueries(pools.app.connection),
             limiter=limiter,
             cache=cache if settings.api_cache_ttl_seconds > 0 else None,
             checks=checks,
+            pools=pools,
         )
 
 
@@ -359,6 +369,10 @@ def _answer(
         raise HTTPException(503, "the service's LLM budget is used up; try again later")
     if result.error_kind == "llm":
         raise HTTPException(502, "the language model provider is unavailable; try again")
+    if result.error_kind == "db":
+        raise HTTPException(
+            503, "the database is busy or unavailable; try again", headers={"Retry-After": "5"}
+        )
     return to_response(result)
 
 
@@ -413,6 +427,8 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         else:
             app.state.services = Services.from_settings(settings or Settings())
         yield
+        if app.state.services.pools is not None:
+            app.state.services.pools.close()  # graceful shutdown: return connections
 
     app = FastAPI(
         title="QueryCraft",
@@ -452,8 +468,12 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
             except Exception as e:
                 results[name] = f"error: {type(e).__name__}"
         ready = all(v == "ok" for v in results.values())
+        body: dict[str, Any] = {"status": "ready" if ready else "not ready", "checks": results}
+        pools = _services(request).pools
+        if pools is not None:
+            body["pools"] = pools.stats()  # size, idle, waiting: a saturation signal
         return JSONResponse(
-            {"status": "ready" if ready else "not ready", "checks": results},
+            body,
             status_code=200 if ready else 503,
         )
 

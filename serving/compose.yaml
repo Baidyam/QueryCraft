@@ -44,18 +44,16 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
       LLM_BUDGET_USD: ${LLM_BUDGET_USD:-5}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      # Shared with the CLI through the bind mount below, so the budget cap
-      # counts both. Single process only; a multi-instance deploy moves the
-      # ledger to the database (docs/ARCHITECTURE.md, Phase D).
-      LLM_SPEND_FILE: /app/.querycraft/spend.json
+      # Spend ledger in billing.llm_spend: shared by every API instance, the
+      # CLI and eval runs (when they set LLM_SPEND_STORE=postgres too).
+      LLM_SPEND_STORE: postgres
+      DB_POOL_MAX: ${DB_POOL_MAX:-5}
       TRACING_EXPORTER: ${TRACING_EXPORTER:-langfuse}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_PROJECT_ID: ${LANGFUSE_PROJECT_ID:-}
       LOG_FORMAT: json
-    volumes:
-      - ./.querycraft:/app/.querycraft
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     command: ["querycraft", "serve", "--host", "0.0.0.0", "--port", "8000"]

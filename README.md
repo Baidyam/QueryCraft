@@ -110,8 +110,10 @@ uv run querycraft ask "Revenue by state in 2018" --json   # full result, tokens,
 uv run querycraft schema                                   # what the model is told about the DB
 ```
 
-**Spending cap:** every call is priced and added to `.querycraft/spend.json`. Once the total
-reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is sent (exit code 3).
+**Spending cap:** every call is priced and recorded in a spend ledger: `.querycraft/spend.json`
+by default, or with `LLM_SPEND_STORE=postgres` a table shared by the CLI, eval runs and every API
+instance (`querycraft spend` shows the total). Once the total reaches `LLM_BUDGET_USD` (default
+`5`), calls are refused before any request is sent (exit code 3).
 On OpenRouter the ledger records the cost OpenRouter reports for each call, so it matches your bill.
 A typical question costs about $0.001–0.002.
 
@@ -128,7 +130,7 @@ curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
 API keys (only hashes stored), per-key rate limits, per-user daily budgets, an answer cache
 (a repeated question costs $0 and returns in under a millisecond; identical questions arriving
 together share one LLM call; a thumbs-down removes a wrong answer from the cache), and every
-request in the audit trail. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
+request in the audit trail. Connection pools, and a spend ledger shared by every instance. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
 
 ### Streamlit UI
 

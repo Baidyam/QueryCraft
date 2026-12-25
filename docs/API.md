@@ -93,7 +93,7 @@ audit trail, look them up with `querycraft show <query_id>`).
 | 422 | invalid body, or question longer than `API_MAX_QUESTION_CHARS` (500) |
 | 429 | rate limit (`Retry-After` header) or the user's daily budget reached |
 | 502 | the LLM provider failed on every model in the failover chain |
-| 503 | the service's total LLM budget is used up, or the budget check is unavailable |
+| 503 | the service's total LLM budget is used up, the budget check or spend ledger is unavailable, or no database connection was free within `DB_POOL_TIMEOUT_SECONDS` (`Retry-After: 5`) |
 
 ## Keys
 
@@ -116,7 +116,7 @@ uv run querycraft keys revoke qc_5RtIMuB --reason "laptop lost"
 |---|---|---|
 | Rate limit (per key, per minute) | Redis `INCR` with expiry, or in-process | **fail open**: logged; the daily budget still caps spend |
 | Daily budget (per user, USD, resets 00:00 UTC) | sum of `cost_usd` in `audit.queries` | **fail closed** (503): without the figure, don't spend |
-| Service budget (`LLM_BUDGET_USD`) | spend ledger | 503 once reached |
+| Service budget (`LLM_BUDGET_USD`) | spend ledger: `billing.llm_spend` in Postgres, shared by every instance | **fail closed** (503): no LLM call without the total |
 | Answer cache | Redis with TTL, or in-process LRU | **fail open**: answers cost money but still work |
 
 Limits run before the cache, so a user over their rate limit or daily budget
@@ -193,6 +193,45 @@ answers still work, they just cost money, and single-flight is off.
 | `qc:lock:<sha256>` | single-flight lock, random owner token | lock TTL |
 | `qc:rl:<key id>:<minute>` | rate-limit counter | 120 s |
 
+## Spend ledger and connection pools
+
+**Spend ledger.** Every LLM call appends one row (model, calls, cost) to
+`billing.llm_spend` in the audit database (migration 004); the total is a
+`SUM`. Every API instance, the CLI and eval runs read the same total, so the
+$5 budget means $5 overall, not $5 per instance. The service role can insert
+and read but not update or delete, so nothing in the app can reset its own
+spend. Before each call the total is checked; if it can't be read, the call
+is not made. If recording fails after a call (the money is already spent), it
+is logged as an error with the amount, and the cost is still in
+`audit.llm_calls`.
+
+Calls that pass the check at the same moment can each go ahead, so the budget
+can be overshot by at most *(calls in flight) × (one call's cost)*, a few
+cents at this scale. Moving from the old file: `querycraft spend import-file`
+(once, idempotent); `querycraft spend` shows the total.
+
+**Connection pools.** The service keeps two pools (psycopg_pool): the
+read-only data role and the app role. A request borrows a connection that is
+already open instead of making a new TCP + authentication handshake, which
+also keeps the number of server connections fixed under load. Details:
+
+* The engine borrows a reader connection only while SQL runs, not during the
+  LLM calls (seconds each), so a pool of 5 serves many more than 5 concurrent
+  questions.
+* Connections are checked before being handed out, recycled every 30 minutes
+  and closed after 5 idle minutes (down to `DB_POOL_MIN`).
+* If no connection is free within `DB_POOL_TIMEOUT_SECONDS`, the request
+  fails fast with 503 + `Retry-After` instead of piling up.
+* `/readyz` checks both databases through the pools and reports their size,
+  idle connections, waiting requests and errors.
+* Pools are closed on shutdown. The CLI doesn't use them (one connection per
+  command).
+
+**Sizing.** Each instance holds up to `DB_POOL_MAX` connections per pool. The
+roles have connection limits: `querycraft_app` 20, `text2sql_reader`
+`READER_CONNECTION_LIMIT`. Keep *instances × DB_POOL_MAX* under each, with
+room for the CLI and Grafana. Example: 3 instances × 5 = 15 app connections, under 20.
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -204,19 +243,21 @@ answers still work, they just cost money, and single-flight is off.
 | `API_MAX_QUESTION_CHARS` | 500 | longer questions are rejected |
 | `API_SINGLEFLIGHT_WAIT_SECONDS` | 30 | how long identical questions wait for the first one's answer; 0 = off |
 | `API_SINGLEFLIGHT_LOCK_SECONDS` | 90 | the single-flight lock expires after this, even if its holder crashed |
+| `LLM_SPEND_STORE` | `file` | `postgres`: shared ledger in `billing.llm_spend` (the containers use this); `file`: `LLM_SPEND_FILE`, one process only |
+| `DB_POOL_MIN` / `DB_POOL_MAX` | 1 / 5 | connections per pool, per instance |
+| `DB_POOL_TIMEOUT_SECONDS` | 5 | wait this long for a free connection, then 503 |
 
 ## Container hardening (serving/compose.yaml)
 
 Non-root user, read-only root filesystem, all Linux capabilities dropped,
 `no-new-privileges`, ports bound to localhost, only the read-only SQL role, the
-append-only audit role and the LLM key in its environment. Redis has no
+append-only audit role and the LLM key in its environment; no volumes (the
+spend ledger is in Postgres). Redis has no
 persistence and evicts least-recently-used keys when full.
 
 ## Not done yet (rest of Phase D)
 
 * Deploy to a host with staging and production, secrets in the platform's store.
-* Spend ledger in the database instead of a file, so several instances share one budget.
-* Connection pooling (each request opens its connections today; fine at demo scale).
 * Cache, later: a semantic cache (reuse answers to reworded questions, behind
   strict tests: "top 5" and "top 10" read alike but differ), and a separate
   question → SQL layer so a data refresh re-runs stored SQL instead of calling

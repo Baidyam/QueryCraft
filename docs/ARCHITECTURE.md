@@ -203,6 +203,8 @@ flowchart LR
 - **Runtime:** a managed container platform (AWS ECS Fargate, Fly.io or Render) for the API, 2+ instances behind a load balancer.
 - **Databases:** managed Postgres (for example AWS RDS or Neon) with a read replica. Automated backups and point-in-time recovery.
 - **Config and secrets:** environment variables injected from the platform's secrets manager. `.env` is only for local development.
+- **Connections:** each instance keeps two small pools (`DB_POOL_MAX`, default 5). Size so that *instances × DB_POOL_MAX* stays under each role's connection limit (app role: 20). Add PgBouncer once instances × pool size approaches the limits.
+- **Shared state:** Redis (cache, single-flight locks, rate limits) and Postgres (audit trail, keys, spend ledger). Instances keep no state of their own, so any can serve any request.
 - **Migrations:** Alembic for the app database, run as a one-off job before each deploy.
 - **Rollback:** images are immutable and tagged by git SHA. Rollback means redeploying the previous tag.
 
@@ -222,6 +224,8 @@ flowchart LR
 | Many identical new questions at once | single-flight: one LLM call, the others wait for its cached answer (bounded wait, self-expiring lock) |
 | A wrong answer gets cached | a thumbs-down evicts it and blocks the same SQL from being cached again for one TTL |
 | Redis down | cache, single-flight and shared rate limits are skipped (logged); answers still work |
+| Connection pool exhausted | after `DB_POOL_TIMEOUT_SECONDS` (5 s), 503 + `Retry-After`; `/readyz` shows waiting requests |
+| Spend ledger unreachable | no LLM call is made (503); a failed write after a call is logged with its cost |
 
 ---
 
@@ -277,3 +281,5 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 18 | Streamlit UI is a client of the HTTP API | every control (keys, limits, budgets, cache, audit) applies to the UI for free; the UI holds no DB or LLM credentials | Streamlit calling the engine in-process (bypasses the API's controls) |
 | 19 | Single-flight on cache misses: a Redis lock with an owner token and expiry; waiters poll the cache | identical concurrent questions cost one LLM call, across instances; a crashed holder can't block anyone | a per-process lock (doesn't work across replicas), or no coalescing (pay N times during a spike) |
 | 20 | A thumbs-down evicts the cached answer, compared by SQL fingerprint, and blocks re-caching the same SQL | users stop a wrong answer spreading within seconds, not after the 24 h TTL; a stale vote can't remove a newer answer | wait for the TTL, or an admin-only flush |
+| 21 | Connection pools in the service; the engine borrows a connection only around SQL execution | no handshake per request, a fixed number of server connections, and LLM calls (seconds) don't occupy connections; fail fast with 503 when exhausted | a connection per request (slow, unbounded under load), or PgBouncer in front (one more service; worth it at many instances) |
+| 22 | Spend ledger as append-only rows in Postgres, total = SUM, check fails closed | one budget across instances and processes; no read-modify-write race; the service can't reset its own spend | the JSON file (per machine), a Redis counter (lost on restart without persistence), or reserving worst-case cost before each call (exact cap, more moving parts; overshoot is cents today) |

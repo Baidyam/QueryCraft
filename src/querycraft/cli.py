@@ -261,8 +261,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     from querycraft.api import create_app
 
-    # One worker per process: the spend ledger and in-memory limits are per process.
-    # Scale out with more instances behind a load balancer, sharing Redis.
+    # One worker per process. Scale out with more instances behind a load
+    # balancer: they share Redis (cache, limits) and, with
+    # LLM_SPEND_STORE=postgres, one spend ledger.
     uvicorn.run(
         create_app(get_settings()),
         host=args.host,
@@ -312,6 +313,43 @@ def _cmd_keys_revoke(args: argparse.Namespace) -> int:
         "API key revoked",
         extra={"prefix": args.prefix, "takes_effect_within_s": settings.api_key_cache_seconds},
     )
+    return 0
+
+
+# ------------------------------------------------------------------ spend
+def _cmd_spend(args: argparse.Namespace) -> int:
+    from querycraft.llm import PostgresSpendLedger, make_ledger
+
+    settings = get_settings()
+    ledger = make_ledger(settings)
+    spent = ledger.total()
+    where = (
+        "billing.llm_spend (Postgres)"
+        if isinstance(ledger, PostgresSpendLedger)
+        else settings.llm_spend_file
+    )
+    print(
+        f"LLM spend: ${spent:.4f} of ${settings.llm_budget_usd:.2f}"
+        f" ({spent / settings.llm_budget_usd:.1%})  store: {where}"
+        if settings.llm_budget_usd
+        else f"LLM spend: ${spent:.4f} (no budget set)  store: {where}"
+    )
+    return 0
+
+
+def _cmd_spend_import(args: argparse.Namespace) -> int:
+    from querycraft.llm import PostgresSpendLedger
+    from querycraft.pools import direct
+
+    settings = get_settings()
+    ledger = PostgresSpendLedger(direct(settings.require_app_url()), settings.llm_budget_usd)
+    path = Path(args.file or settings.llm_spend_file)
+    amount = ledger.import_file(path)
+    if amount:
+        log.info("spend imported", extra={"file": str(path), "usd": amount})
+    else:
+        log.info("nothing imported (no file, or already imported)", extra={"file": str(path)})
+    print(f"Postgres ledger total: ${ledger.total():.4f}")
     return 0
 
 
@@ -476,6 +514,15 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("prefix")
     k.add_argument("--reason")
     k.set_defaults(func=_cmd_keys_revoke)
+
+    p = sub.add_parser("spend", help="LLM spend so far against LLM_BUDGET_USD")
+    p.set_defaults(func=_cmd_spend)
+    ssub = p.add_subparsers(dest="spend_command")
+    s = ssub.add_parser(
+        "import-file", help="carry the JSON spend file's total into Postgres (once)"
+    )
+    s.add_argument("--file", help="default: LLM_SPEND_FILE")
+    s.set_defaults(func=_cmd_spend_import)
 
     p = sub.add_parser("history", help="recent questions from the audit trail")
     p.add_argument("--limit", type=int, default=20)

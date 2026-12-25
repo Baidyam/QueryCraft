@@ -13,10 +13,9 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import psycopg
 
@@ -35,10 +34,14 @@ from querycraft.llm import (
     Usage,
     record_llm_calls,
 )
+from querycraft.pools import Connector
 from querycraft.prompts import PromptBuilder
 from querycraft.redact import redact
 from querycraft.runinfo import fingerprint
 from querycraft.sql_guard import UnsafeSQLError
+
+if TYPE_CHECKING:
+    from querycraft.pools import Pools
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +91,9 @@ class AskResult:
         return d
 
 
-ConnFactory = Callable[[], psycopg.Connection[Any]]
+# Returns a context manager yielding a connection: psycopg.connect (closed after
+# the block) or a pool's .connection (returned to the pool after the block).
+ConnFactory = Connector
 
 
 def prompt_fingerprint(stable_prefix: str) -> str:
@@ -199,6 +204,12 @@ class QueryEngine:
                 result.status, result.error, result.error_kind = "failed", str(e), "budget"
             except LLMError as e:
                 result.status, result.error, result.error_kind = "failed", str(e), "llm"
+            except psycopg.OperationalError as e:
+                # Couldn't get a connection (database down, or the pool exhausted
+                # for DB_POOL_TIMEOUT_SECONDS). SQL errors inside a query are
+                # handled per attempt and never reach here.
+                log.error("database unavailable", extra={"error": f"{type(e).__name__}: {e}"})
+                result.status, result.error, result.error_kind = "failed", str(e), "db"
             result.timings_ms["total"] = round((time.perf_counter() - t0) * 1000, 1)
             span.set_attribute("querycraft.status", result.status)
             span.set_attribute("querycraft.repairs", result.repairs)
@@ -260,39 +271,42 @@ class QueryEngine:
     # ------------------------------------------------------------------ stages
     def _run(self, conv: Conversation, result: AskResult, *, explain: bool) -> None:
         max_attempts = 1 + self.settings.max_repairs
-        with self.connect() as conn:
-            for _ in range(max_attempts):
-                t = time.perf_counter()
-                gen = self.generator.generate(conv)
-                self._timing(result, "llm_generate", t)
-                result.usage.add(gen.usage)
-                draft = gen.draft
-                result.assumptions = draft.assumptions
-                result.terms_used = draft.terms_used
+        for _ in range(max_attempts):
+            t = time.perf_counter()
+            gen = self.generator.generate(conv)
+            self._timing(result, "llm_generate", t)
+            result.usage.add(gen.usage)
+            draft = gen.draft
+            result.assumptions = draft.assumptions
+            result.terms_used = draft.terms_used
 
-                if draft.intent != "answer":
-                    self._finish_non_answer(draft, result)
-                    return
-                if not draft.sql:
-                    raise LLMError("intent was 'answer' but no SQL was returned")
-
-                attempt = Attempt(sql=draft.sql)
-                result.attempts.append(attempt)
-                result.sql = draft.sql
-                stage, error = self._execute(conn, draft.sql, result)
-                if stage is None:
-                    break
-                attempt.stage, attempt.error = stage, error
-                log.warning("sql attempt failed", extra={"stage": stage, "error": error})
-                # Append-only repair turn: the model sees its own reply and the error.
-                conv.messages.append({"role": "assistant", "content": gen.assistant_content})
-                conv.messages.append(
-                    {"role": "user", "content": self.prompts.repair_message(stage, error)}
-                )
-            else:
-                result.status = "failed"
-                result.error = f"no working SQL after {max_attempts} attempts"
+            if draft.intent != "answer":
+                self._finish_non_answer(draft, result)
                 return
+            if not draft.sql:
+                raise LLMError("intent was 'answer' but no SQL was returned")
+
+            attempt = Attempt(sql=draft.sql)
+            result.attempts.append(attempt)
+            result.sql = draft.sql
+            # Hold a database connection only while the SQL runs, not during
+            # the LLM calls around it (seconds each): with a pool, holding it
+            # would cap concurrent questions at the pool size.
+            with self.connect() as conn:
+                stage, error = self._execute(conn, draft.sql, result)
+            if stage is None:
+                break
+            attempt.stage, attempt.error = stage, error
+            log.warning("sql attempt failed", extra={"stage": stage, "error": error})
+            # Append-only repair turn: the model sees its own reply and the error.
+            conv.messages.append({"role": "assistant", "content": gen.assistant_content})
+            conv.messages.append(
+                {"role": "user", "content": self.prompts.repair_message(stage, error)}
+            )
+        else:
+            result.status = "failed"
+            result.error = f"no working SQL after {max_attempts} attempts"
+            return
 
         result.status = "answered"
         if explain:
@@ -376,8 +390,12 @@ def build_engine(
     generator: SqlGenerator | None = None,
     glossary_path: str = "semantic/glossary.yaml",
     examples_path: str = "semantic/examples.jsonl",
+    pools: Pools | None = None,
 ) -> QueryEngine:
-    """Wire the production engine: schema from the live DB, configured LLM as generator."""
+    """Wire the production engine: schema from the live DB, configured LLM as generator.
+
+    With `pools` (the HTTP service) the engine, audit recorder and spend ledger
+    borrow pooled connections; without (the CLI) each use opens its own."""
     from pathlib import Path
 
     from querycraft.catalog import load_catalog
@@ -386,7 +404,8 @@ def build_engine(
     from querycraft.semantic import load_examples, load_glossary
 
     reader_url = settings.require_reader_url()
-    with connect(reader_url) as conn:
+    reader: Connector = pools.reader.connection if pools else (lambda: connect(reader_url))
+    with reader() as conn:
         catalog = load_catalog(conn)
     prompts = PromptBuilder(
         catalog=catalog,
@@ -394,18 +413,20 @@ def build_engine(
         examples=load_examples(Path(examples_path)),
     )
     from querycraft.audit import PostgresAuditRecorder
+    from querycraft.llm import make_ledger
     from querycraft.runinfo import file_fingerprint
 
+    app = pools.app.connection if pools else None
     recorder: AuditRecorder | None = None
     if settings.app_database_url is not None:
-        recorder = PostgresAuditRecorder.from_settings(settings)
+        recorder = PostgresAuditRecorder.from_settings(settings, app)
     else:
         log.warning("APP_DATABASE_URL not set: questions will NOT be recorded in the audit trail")
     return QueryEngine(
         settings,
         prompts,
-        generator or OpenAICompatibleClient(settings),
-        connect=lambda: connect(reader_url),
+        generator or OpenAICompatibleClient(settings, ledger=make_ledger(settings, app)),
+        connect=reader,
         recorder=recorder,
         glossary_hash=file_fingerprint(glossary_path),
     )

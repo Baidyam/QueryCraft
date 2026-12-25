@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # Spending guard: refuse new LLM calls once the recorded spend reaches this.
     # Also set a hard limit in the provider's billing console; this is a second layer.
     llm_budget_usd: float = Field(default=5.0, ge=0)
+    # Where spend is recorded. "file": a JSON file, for one process on one
+    # machine. "postgres": billing.llm_spend in the app database, shared by the
+    # CLI, eval runs and every API instance (needs APP_DATABASE_URL).
+    llm_spend_store: Literal["file", "postgres"] = "file"
     llm_spend_file: str = ".querycraft/spend.json"
     # Override the price table (USD per million tokens) for models it doesn't know.
     llm_price_input: float | None = Field(default=None, ge=0)
@@ -104,6 +108,12 @@ class Settings(BaseSettings):
     api_singleflight_wait_seconds: float = Field(default=30, ge=0, le=120)
     # The lock expires on its own after this long (a crashed request can't hold it).
     api_singleflight_lock_seconds: float = Field(default=90, gt=0, le=600)
+    # Connection pools (HTTP service only; the CLI opens one connection per use).
+    # Per instance and per pool: keep instances x db_pool_max under the roles'
+    # connection limits (reader: READER_CONNECTION_LIMIT, app role: 20).
+    db_pool_min: int = Field(default=1, ge=0, le=50)
+    db_pool_max: int = Field(default=5, ge=1, le=50)
+    db_pool_timeout_seconds: float = Field(default=5, gt=0, le=60)
 
     @field_validator(
         "langfuse_public_key",

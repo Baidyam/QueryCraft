@@ -381,6 +381,32 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - Live, free: a cached question asked with a temporary key ($0), then a thumbs-down returned `cache_evicted: true`, Redis went from 6 to 5 answers with 1 rejection marker, and the API logged `negative feedback ... evicted: true`. The temporary key was revoked.
 - **Interview angle:** "A cache in front of an LLM needs two things a plain cache doesn't: coalescing, because a miss is slow and expensive, and a way for users to invalidate, because a cached wrong answer is wrong for everyone."
 
+### 42. One budget for every instance, and connection pools
+- **Goal:** two blockers before running more than one API instance.
+  1. *The spend ledger was a JSON file.* Each instance (and each machine) kept its own total, so "$5 budget" would really mean $5 per instance.
+  2. *Every request opened new database connections*, paying a TCP + authentication handshake each time, with no bound on how many connections a traffic spike could open.
+- **Ledger design (migration 004):**
+  - `billing.llm_spend` gets one appended row per LLM call; the total is `SUM(cost_usd)`. Concurrent writers never overwrite each other (no read-modify-write), and every process sees one total.
+  - The service role can `INSERT` and `SELECT` only, so a compromised service can't reset its own spend; Grafana can read it.
+  - `check()` fails closed (`BudgetCheckUnavailableError`, a subclass of the budget error, so the existing "nothing sent, 503" path applies). `record()` after a call logs the amount on failure instead of hiding the answer.
+  - `LLM_SPEND_STORE=file|postgres`. The containers use postgres; the CLI joins with one line in `.env`.
+  - `querycraft spend` shows the total, and `querycraft spend import-file` carried over the existing $0.6583 (idempotent per file name).
+  - **Known bound, documented rather than engineered away:** calls that pass the check at the same moment can each proceed, so the overshoot is at most (calls in flight) × (one call's cost). A hard cap would reserve worst-case cost first (ADR 22).
+- **Pool design:**
+  - Two `psycopg_pool` pools (reader, app role) built at startup and closed on shutdown. Connections are checked on checkout, recycled every 30 min and closed after 5 idle minutes.
+  - Everything that touches Postgres now takes a *connector*: the CLI passes a URL (one connection per use) and the service passes `pool.connection`, so there's one code path.
+  - Row factories moved from the connection to the cursor, because a pooled connection is shared and a changed row factory would leak into the next borrower.
+  - No free connection within `DB_POOL_TIMEOUT_SECONDS` raises `PoolTimeout` → `error_kind="db"` → 503 + `Retry-After`. `/readyz` reports pool size, idle connections, waiting requests and errors.
+- **Real issue found while designing:** the engine opened its reader connection *before* the first LLM call and held it through every repair and LLM round-trip. Harmless with one connection per request, but with a pool it would cap concurrent questions at the pool size while the connections sat idle waiting for the model. The connection is now borrowed only around each SQL execution. A unit test checks the order (LLM call, then borrow, then return), and an integration test runs **6 concurrent questions on a pool of one connection**, all answered.
+- **Pitfalls:**
+  - The idempotent import first used `LOCK TABLE ... SHARE ROW EXCLUSIVE` to serialize concurrent imports. That mode needs UPDATE/DELETE rights the append-only role deliberately lacks; it uses a transaction-scoped advisory lock instead. Caught before running.
+  - A readiness test built the real service and failed on the missing LLM key (the client is built even if never called), then again because `Settings.model_copy` skips validation, so a plain string wasn't wrapped as `SecretStr`. The test passes a `SecretStr` placeholder, which is never sent anywhere.
+- **Verified by:**
+  - 8 unit tests: store selection, the postgres store needs the app DB, an unreadable total blocks the call and nothing is sent, a failed insert is logged with the amount, a DB outage becomes `error_kind="db"`, the connection is not held during the LLM call, and the API maps it to 503 + `Retry-After`.
+  - 7 integration tests: 50 concurrent writes lose nothing; two "instances" share one budget; the service can't UPDATE, DELETE or TRUNCATE the ledger, and Grafana can read but not write; the import runs once; 6 concurrent questions on a 1-connection pool; an exhausted pool fails in about 0.5 s as a db error; `/readyz` reports pools, and they're closed on shutdown.
+  - Live: migration 004 applied to the dev audit DB; the import moved $0.6583 and a second run added nothing; `querycraft spend` reads Postgres. Containers rebuilt (no volume; ledger in Postgres); `/readyz` shows both pools; 20 authenticated requests left Postgres with the same 1 app and 2 reader connections. No paid question was sent; the ledger write is covered by the integration tests.
+- **Interview angle:** "Shared limits need shared state: a per-process budget multiplies with every replica. And with a pool, what matters is how long you hold a connection, not how many you have: never hold one while waiting on an LLM."
+
 ---
 
 ## Template for new entries

@@ -21,6 +21,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from querycraft.config import ConfigError, Settings
+from querycraft.pools import Connector, as_connector
 
 KEY_PREFIX = "qc_"
 _SHOWN_PREFIX = 10  # "qc_" + 7 chars: enough to identify a key, useless to an attacker
@@ -104,8 +105,9 @@ def revoke_key(settings: Settings, prefix: str, reason: str | None = None) -> No
 class KeyStore:
     """Validate keys and read per-user spend, with the read-only app role."""
 
-    def __init__(self, app_url: str, *, cache_seconds: float = 60.0) -> None:
-        self.app_url = app_url
+    def __init__(self, target: str | Connector, *, cache_seconds: float = 60.0) -> None:
+        """`target`: the app-role URL or a pool's connector."""
+        self.connect = as_connector(target)
         self.cache_seconds = cache_seconds
         self._cache: dict[str, tuple[float, ApiKey | None]] = {}
         self._lock = threading.Lock()
@@ -128,7 +130,7 @@ class KeyStore:
         return found
 
     def _fetch(self, key_hash: str) -> ApiKey | None:
-        with psycopg.connect(self.app_url, row_factory=dict_row, connect_timeout=5) as conn:
+        with self.connect() as c, c.cursor(row_factory=dict_row) as conn:
             row = conn.execute(
                 "SELECT k.id, k.prefix, k.user_id, k.name, k.rate_per_minute, k.daily_budget_usd"
                 " FROM auth.api_keys k"
@@ -151,7 +153,7 @@ class KeyStore:
 
     def spent_today(self, user_id: str) -> float:
         """LLM spend recorded for this user since midnight UTC (from the audit trail)."""
-        with psycopg.connect(self.app_url, connect_timeout=5) as conn:
+        with self.connect() as conn:
             row = conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0) FROM audit.queries"
                 " WHERE user_id = %s AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC')"
