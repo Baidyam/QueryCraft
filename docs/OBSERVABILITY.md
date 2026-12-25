@@ -181,7 +181,9 @@ by difficulty and by tag (pitfall), so a regression points at a topic.
    question-file fingerprints. Change any of them and CI fails until you run
    `make scorecard` and commit `eval/results/`.
 2. Its accuracy must be at least 80% (`--min-accuracy`).
-3. It may not drop more than 3 points below the latest run on `main` (`--max-drop`).
+3. It may not drop more than 3 points below the latest run on `main` with the same
+   question set (`--max-drop`). Scores on different question sets are not comparable,
+   so a changed eval set skips this check; the change is reviewed in the PR.
 
 ## 6. Grafana: dashboard and alerts
 

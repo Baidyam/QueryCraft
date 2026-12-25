@@ -152,18 +152,47 @@ If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to
 
 ## Live scorecard
 
-The 15 seed questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard` (= `querycraft eval`). It spends about $0.01, counted against the budget cap. **Every run is kept**: `eval/results/runs/`, one line per run in `eval/results/history.jsonl`, and in the audit database for the Grafana accuracy chart.
+165 questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard` (= `querycraft eval`); `--repeat 3` asks every question 3 times to measure flakiness. Spend is counted against the budget cap. **Every run is kept**: `eval/results/runs/`, one line per run in `eval/results/history.jsonl`, and in the audit database for the Grafana accuracy chart.
 
-**Latest run `f23c7bdc` (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`): 15 / 15 passed.**
+**Latest run `4e56e4b5` (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`, 165 questions × 3 attempts): 97.2% accuracy.**
 
 | | |
 |---|---|
-| Passed | **15 / 15** (14 answered correctly, 1 ambiguous question correctly answered with a clarifying question) |
-| Cost | **$0.0088** total, about **$0.0006 per question** (2 LLM calls each) |
-| Latency | median 4.1 s, slowest 9.8 s per question (almost all of it LLM time) |
-| Self-repairs / backup model used | 0 / 0 |
+| Accuracy | **97.2%** (481 / 495 attempts) |
+| Questions passing all 3 attempts | **155 / 165** |
+| Flaky (passed some attempts, failed others) | 9 |
+| Failed all 3 attempts | 1: q155 (should ask a clarifying question, answered instead) |
+| Cost | **$0.27** for 495 attempts, about **$0.0005 per attempt** (2 LLM calls each) |
+| Latency per attempt | median 4.2 s, p95 9.5 s (almost all of it LLM time) |
+| Self-repairs | 7 |
 
-**Run history** (`querycraft eval-history`):
+| Difficulty | Accuracy |
+|---|---|
+| easy (46) | 138 / 138 = **100%** |
+| medium (59) | 176 / 177 = 99.4% |
+| hard (48) | 134 / 144 = 93.1% |
+| ambiguous: clarify + refuse (12) | 33 / 36 = 91.7% (all 18 refuse attempts passed, including the prompt injection) |
+
+Weakest topics (accuracy by tag): `review_fanout` 73%, `cohort` 83%, `needs_clarification` 83%, `payment_fanout` 89%, `order_items_fanout` 91%. All per-tag numbers are in [eval/results/latest.json](eval/results/latest.json).
+
+**Model comparison** (same 165 questions, prompt and glossary; Mistral run `efce7a85`, 1 attempt, no backup model):
+
+| | `openai/gpt-5.6-luna` (primary) | `mistralai/mistral-small-2603` (backup) |
+|---|---|---|
+| Accuracy | **97.2%** | 65.5% |
+| Hard questions | 93.1% | 47.9% |
+| Clarify + refuse | 91.7% | 100% |
+| Cost per attempt | ~$0.0005 | ~$0.0003 |
+| Median latency | 4.2 s | **2.7 s** |
+
+Mistral is faster and cheaper but wrong on a third of the questions: it applies the "valid orders" filter to questions about all orders (16 misses), sums payments as revenue against the glossary (6), and falls into fan-out joins and the `customer_id` trap. GPT stays primary; Mistral stays the backup, because a 65% answer for a few minutes of outage beats an error page. Safety does not depend on the model: both refused every unsafe request.
+
+**Read this honestly.**
+- The first baseline (`481a5496`, 95.2%) had four questions failing every attempt. Three were answer-key artifacts: the model returned the right numbers with different label columns (q095, q114, q141). Their gold SQL now checks only the numbers. q158 ("Which city has the most customers?") was reclassified from clarify to answerable, and the glossary gained a `city_names_repeat` pitfall (engineering log entries 36–37).
+- Flaky questions are the useful signal: same question, same prompt, different SQL. They cluster on review fan-out joins and cohort questions, where the glossary and examples need work.
+- 165 questions on one dataset is still a small benchmark; read the number with a few points of uncertainty.
+
+**Run history** (`querycraft eval-history`). The first six runs used the original 15 questions:
 
 | Run | Score | Failed | What changed before this run |
 |---|---|---|---|
@@ -173,30 +202,13 @@ The 15 seed questions asked end to end through the real system: question → LLM
 | `d1799270` | 13/15 | q007, q011 | **nothing**: same prompt and glossary hashes. Model variance, debugged with `querycraft show`: a repair introduced an `order_items` fan-out (q007) |
 | `cd169a2a` | 15/15 | – | AOV definition; q011 grades only the averages it asks for; plain-text answers (passed without a repair, so it didn't test the real fix) |
 | `f23c7bdc` | 15/15 | – | glossary: `order_items_fanout` pitfall, the real cause of the q007 miss |
+| `481a5496` | 95.2% (151/165 ×3) | 14 questions, 10 flaky | eval set grown to 165 questions; 3 attempts each |
+| `efce7a85` | 65.5% (108/165 ×1) | 57 | model comparison: Mistral Small as the only model |
+| `4e56e4b5` | 97.2% (155/165 ×3) | 10 questions, 9 flaky | gold label fixes (q095, q114, q141), q158 answerable, `city_names_repeat` pitfall |
 
 The first three runs were recorded before run storage existed and were imported from saved results (run fingerprints are partly unknown, see each file's `notes`). One earlier run was lost to an overwritten file, which is why runs are now append-only.
 
-| ID | Difficulty | Question | Latest |
-|---|---|---|---|
-| q001 | easy | How many orders are in the dataset? | ✅ |
-| q002 | easy | How many unique customers have placed an order? | ✅ |
-| q003 | easy | Which 5 states have the most customers? | ✅ |
-| q004 | easy | What is the total payment value by payment type? | ✅ |
-| q005 | medium | How many orders were placed each month in 2017? | ✅ |
-| q006 | medium | What are the top 10 product categories by revenue? Use English names. | ✅ |
-| q007 | medium | What is the average order value? | ✅ |
-| q008 | medium | What is the average delivery time in days for each customer state, slowest first? | ✅ |
-| q009 | easy | Which installment count is most common for credit card payments? | ✅ |
-| q010 | hard | What percentage of delivered orders arrived late? | ✅ |
-| q011 | hard | How does the average review score compare between late and on-time deliveries? | ✅ |
-| q012 | hard | What share of customers are repeat customers? | ✅ |
-| q013 | hard | Who are the top 10 sellers by revenue, and what is each one's average review score? | ✅ |
-| q014 | hard | What was the month-over-month revenue growth in 2017? | ✅ |
-| q015 | ambiguous | Show me the best sellers. | ✅ asked a clarifying question (which "best", ranked how?) |
-
-**How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior, for example a clarifying question.
-
-**Read this honestly.** 15 questions is a smoke test, not a benchmark. Across 6 runs the score went 14, 14, 15, 13, 15, 15, and run `d1799270` dropped two questions with no change at all. LLM output varies from run to run, which is why Phase C2 grew the set to 165 questions (answer, clarify and refuse), added repeated runs per question with a flakiness count, and a CI gate that fails when the committed run is stale or accuracy drops. The 165-question baseline is the next run. The full per-question output (SQL, answer, cost, latency, query and trace ids) is in [eval/results/latest.json](eval/results/latest.json).
+**How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior: a clarifying question, or a refusal for unsafe or out-of-scope requests. With repeats, a question passes only if every attempt passes.
 
 ## Development
 
@@ -231,6 +243,7 @@ is a small derived subset used only for automated tests.
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
-- [ ] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate (done); live 165-question baseline and model comparison (next)
+- [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
+- [ ] Phase D: serving: FastAPI, API keys, rate limits, cache, web UI, deploy
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

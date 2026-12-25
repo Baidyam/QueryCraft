@@ -298,6 +298,13 @@ def test_gate_fails_on_low_accuracy_and_regression() -> None:
     assert any("dropped" in p for p in problems)
 
 
+def test_gate_compares_only_runs_on_the_same_eval_set() -> None:
+    from querycraft.evaluate import gate
+
+    other_set = _hist(1.0, questions_hash="old-15-questions")
+    assert gate(CURRENT, [_hist(0.9)], [other_set], min_accuracy=0.8, max_drop=0.03) == []
+
+
 def test_gate_ignores_subset_runs_and_needs_a_full_run() -> None:
     from querycraft.evaluate import gate
 
