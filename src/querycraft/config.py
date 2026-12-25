@@ -7,9 +7,9 @@ reprs or tracebacks by accident.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     admin_database_url: SecretStr | None = None
     # Read-only connection: the only one the text-to-SQL system may use.
     reader_database_url: SecretStr | None = None
+    # Audit database (separate from the data): append-only for the app role.
+    # Unset = questions are not recorded (a warning is logged).
+    app_database_url: SecretStr | None = None
+    # Passwords for the roles `querycraft db migrate` creates (app writer,
+    # Grafana read-only). Only the migrate command reads them.
+    app_db_password: SecretStr | None = None
+    grafana_db_password: SecretStr | None = None
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_format: Literal["console", "json"] = "console"
@@ -66,6 +73,38 @@ class Settings(BaseSettings):
     # How many times a failed or rejected SQL draft is sent back for repair.
     max_repairs: int = Field(default=2, ge=0, le=5)
 
+    # --- Audit trail and tracing (see docs/OBSERVABILITY.md) ---
+    environment: Literal["development", "ci", "staging", "production"] = "development"
+    # Who is asking. The CLI has no login, so this is a label (overridable per call).
+    querycraft_user: str = "local"
+    audit_result_rows: int = Field(default=50, ge=0, le=1_000)  # result rows kept per query
+    # Mask emails, phone numbers, CPF and card-like numbers before anything is
+    # stored or sent to the tracing backend.
+    audit_redact_pii: bool = True
+    audit_retention_days: int = Field(default=90, ge=1)
+    # Tracing: OpenTelemetry spans exported to Langfuse (or printed with "console").
+    tracing_exporter: Literal["langfuse", "console", "none"] = "langfuse"
+    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_project_id: str | None = None
+
+    @field_validator(
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        "langfuse_project_id",
+        "app_database_url",
+        "openrouter_api_key",
+        "gemini_api_key",
+        "openai_api_key",
+        "mistral_api_key",
+        mode="before",
+    )
+    @classmethod
+    def _blank_is_unset(cls, v: Any) -> Any:
+        """`KEY=` in .env means "not set", not an empty secret."""
+        return None if isinstance(v, str) and not v.strip() else v
+
     def api_key_for(self, provider: str) -> str | None:
         key: SecretStr | None = {
             "openrouter": self.openrouter_api_key,
@@ -79,6 +118,11 @@ class Settings(BaseSettings):
         if self.admin_database_url is None:
             raise ConfigError("ADMIN_DATABASE_URL is not set (see .env.example)")
         return self.admin_database_url.get_secret_value()
+
+    def require_app_url(self) -> str:
+        if self.app_database_url is None:
+            raise ConfigError("APP_DATABASE_URL is not set (see .env.example)")
+        return self.app_database_url.get_secret_value()
 
     def require_reader_url(self) -> str:
         if self.reader_database_url is None:

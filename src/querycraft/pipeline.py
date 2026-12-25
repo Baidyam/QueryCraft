@@ -12,23 +12,31 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import psycopg
 
+from querycraft import __version__, tracing
+from querycraft.audit import AuditRecorder, RequestContext, RunInfo
 from querycraft.config import Settings
 from querycraft.db import QueryCostError, run_readonly_query
 from querycraft.llm import (
+    ANSWER_SYSTEM,
     Conversation,
     LLMError,
     LLMRefusalError,
     SqlDraft,
     SqlGenerator,
     Usage,
+    record_llm_calls,
 )
 from querycraft.prompts import PromptBuilder
+from querycraft.redact import redact
+from querycraft.runinfo import fingerprint
 from querycraft.sql_guard import UnsafeSQLError
 
 log = logging.getLogger(__name__)
@@ -48,6 +56,10 @@ class Attempt:
 class AskResult:
     question: str
     status: Status
+    query_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    trace_id: str | None = None
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    audited: bool = False  # True once the audit row was written
     answer: str | None = None
     sql: str | None = None
     columns: list[str] = field(default_factory=list)
@@ -82,38 +94,119 @@ class QueryEngine:
         prompts: PromptBuilder,
         generator: SqlGenerator,
         connect: ConnFactory,
+        recorder: AuditRecorder | None = None,
+        glossary_hash: str = "unknown",
     ) -> None:
         self.settings = settings
         self.prompts = prompts
         self.generator = generator
         self.connect = connect
+        self.recorder = recorder
         self.allowed_tables = prompts.catalog.table_names
         self._prefix = prompts.stable_prefix()  # identical bytes every request -> cache hits
+        from querycraft.runinfo import git_sha
 
-    def ask(self, question: str, *, explain: bool = True) -> AskResult:
+        self.info = RunInfo(
+            app_version=__version__,
+            git_sha=git_sha(),
+            llm_provider=settings.llm_provider,
+            primary_model=getattr(generator, "model", type(generator).__name__),
+            prompt_hash=fingerprint(self._prefix + "\n" + ANSWER_SYSTEM),
+            glossary_hash=glossary_hash,
+        )
+
+    def ask(
+        self,
+        question: str,
+        *,
+        explain: bool = True,
+        ctx: RequestContext | None = None,
+    ) -> AskResult:
+        """Answer one question: traced, recorded in the audit trail, never raises
+        for model/SQL problems (they become status="failed" / "refused")."""
+        ctx = ctx or RequestContext(user_id=self.settings.querycraft_user)
         result = AskResult(question=question, status="failed")
         t0 = time.perf_counter()
-        conv = Conversation(
-            system_prefix=self._prefix,
-            messages=[{"role": "user", "content": self.prompts.user_message(question)}],
-        )
-        try:
-            self._run(conv, result, explain=explain)
-        except LLMRefusalError as e:
-            result.status, result.error = "refused", str(e)
-        except LLMError as e:
-            result.status, result.error = "failed", str(e)
-        result.timings_ms["total"] = round((time.perf_counter() - t0) * 1000, 1)
+        attrs = {
+            "langfuse.trace.name": "ask",
+            "langfuse.user.id": ctx.user_id,
+            "langfuse.trace.tags": [ctx.source, self.info.llm_provider],
+            "langfuse.environment": self.settings.environment,
+            "langfuse.release": self.info.git_sha,
+            "langfuse.version": self.info.prompt_hash,
+            "langfuse.trace.metadata.query_id": str(result.query_id),
+            "langfuse.trace.metadata.prompt_hash": self.info.prompt_hash,
+            "langfuse.trace.metadata.glossary_hash": self.info.glossary_hash,
+        }
+        if ctx.session_id:
+            attrs["langfuse.session.id"] = ctx.session_id
+        if ctx.eval_run_id:
+            attrs["langfuse.trace.metadata.eval_run_id"] = str(ctx.eval_run_id)
+        with (
+            tracing.trace_attributes(attrs),
+            tracing.tracer().start_as_current_span("ask") as span,
+            record_llm_calls() as calls,
+        ):
+            result.trace_id = tracing.current_trace_id()
+            span.set_attribute("langfuse.observation.input", self._redact(question) or "")
+            conv = Conversation(
+                system_prefix=self._prefix,
+                messages=[{"role": "user", "content": self.prompts.user_message(question)}],
+            )
+            try:
+                self._run(conv, result, explain=explain)
+            except LLMRefusalError as e:
+                result.status, result.error = "refused", str(e)
+            except LLMError as e:
+                result.status, result.error = "failed", str(e)
+            result.timings_ms["total"] = round((time.perf_counter() - t0) * 1000, 1)
+            span.set_attribute("querycraft.status", result.status)
+            span.set_attribute("querycraft.repairs", result.repairs)
+            span.set_attribute(
+                "langfuse.observation.output",
+                tracing.as_json(
+                    {
+                        "status": result.status,
+                        "answer": self._redact(result.answer or result.clarifying_question),
+                        "sql": self._redact(result.sql),
+                        "rows": len(result.rows),
+                        "error": self._redact(result.error),
+                    }
+                ),
+            )
+            if result.status == "failed":
+                tracing.mark_error(span, result.error or "failed")
+        self._audit(result, ctx, calls)
         log.info(
             "ask finished",
             extra={
+                "query_id": str(result.query_id),
+                "trace_id": result.trace_id,
                 "status": result.status,
                 "repairs": result.repairs,
                 "usd": result.usage.cost_usd,
                 "ms": result.timings_ms["total"],
+                "audited": result.audited,
             },
         )
         return result
+
+    def _redact(self, text: str | None) -> str | None:
+        return redact(text) if self.settings.audit_redact_pii else text
+
+    def _audit(self, result: AskResult, ctx: RequestContext, calls: list[Any]) -> None:
+        """Fail open: a broken audit database must not stop the user's answer,
+        but it is logged loudly (and the missing rows show up in Grafana)."""
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.record(result, ctx, self.info, calls)
+            result.audited = True
+        except Exception as e:
+            log.error(
+                "audit write failed",
+                extra={"query_id": str(result.query_id), "error": f"{type(e).__name__}: {e}"},
+            )
 
     # ------------------------------------------------------------------ stages
     def _run(self, conv: Conversation, result: AskResult, *, explain: bool) -> None:
@@ -163,6 +256,30 @@ class QueryEngine:
             result.answer = text
 
     def _execute(
+        self, conn: psycopg.Connection[Any], sql: str, result: AskResult
+    ) -> tuple[Stage | None, str]:
+        with tracing.tracer().start_as_current_span("sql.execute") as span:
+            span.set_attribute("langfuse.observation.type", "tool")
+            span.set_attribute("langfuse.observation.input", self._redact(sql) or "")
+            span.set_attribute("db.system.name", "postgresql")
+            stage, error = self._execute_inner(conn, sql, result)
+            if stage is None:
+                span.set_attribute(
+                    "langfuse.observation.output",
+                    tracing.as_json(
+                        {
+                            "columns": result.columns,
+                            "rows": len(result.rows),
+                            "truncated": result.truncated,
+                        }
+                    ),
+                )
+            else:
+                span.set_attribute("querycraft.rejected_by", stage)
+                tracing.mark_error(span, f"{stage}: {self._redact(error)}")
+            return stage, error
+
+    def _execute_inner(
         self, conn: psycopg.Connection[Any], sql: str, result: AskResult
     ) -> tuple[Stage | None, str]:
         t = time.perf_counter()
@@ -227,9 +344,19 @@ def build_engine(
         glossary=load_glossary(Path(glossary_path)),
         examples=load_examples(Path(examples_path)),
     )
+    from querycraft.audit import PostgresAuditRecorder
+    from querycraft.runinfo import file_fingerprint
+
+    recorder: AuditRecorder | None = None
+    if settings.app_database_url is not None:
+        recorder = PostgresAuditRecorder.from_settings(settings)
+    else:
+        log.warning("APP_DATABASE_URL not set: questions will NOT be recorded in the audit trail")
     return QueryEngine(
         settings,
         prompts,
         generator or OpenAICompatibleClient(settings),
         connect=lambda: connect(reader_url),
+        recorder=recorder,
+        glossary_hash=file_fingerprint(glossary_path),
     )

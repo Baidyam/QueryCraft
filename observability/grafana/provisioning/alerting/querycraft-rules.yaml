@@ -1,0 +1,191 @@
+# Alert rules as code. Each rule runs a SQL query on the audit database
+# every minute and fires when the threshold holds for `for`.
+# Notifications: add a contact point (Slack, email, webhook) in Grafana or
+# provision one here; until then firing alerts show under Alerting > Alert rules.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: querycraft
+    folder: QueryCraft
+    interval: 1m
+    rules:
+      - uid: qc-failure-rate
+        title: "High failure rate"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT CASE WHEN count(*) >= 5 THEN 100.0 * avg((status = 'failed')::int) ELSE 0 END AS value FROM audit.queries WHERE created_at > now() - interval '15 minutes' AND source <> 'eval'"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [20]}
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "More than 20% of questions failed in the last 15 minutes (min 5 questions)."
+          runbook: "Check the Debugging table and `querycraft history --status failed`; open a trace with `querycraft show <id>`."
+        labels:
+          severity: critical
+          service: querycraft
+      - uid: qc-latency-p95
+        title: "Slow answers (p95 > 20 s)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms), 0) AS value FROM audit.queries WHERE created_at > now() - interval '15 minutes'"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [20000]}
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: "95th percentile latency over the last 15 minutes is above 20 seconds."
+          runbook: "Usually the LLM provider is slow: check the latency panel and LLM call timings in `querycraft show`."
+        labels:
+          severity: warning
+          service: querycraft
+      - uid: qc-backup-model
+        title: "Primary model failing (backup in use)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT CASE WHEN count(*) >= 5 THEN 100.0 * avg((NOT c.ok OR c.model <> q.primary_model)::int) ELSE 0 END AS value FROM audit.llm_calls c JOIN audit.queries q ON q.id = c.query_id WHERE c.started_at > now() - interval '15 minutes'"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [30]}
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "More than 30% of LLM calls in the last 15 minutes failed or went to the backup model."
+          runbook: "Answers still work through the backup, but check the provider status page and the failover log lines."
+        labels:
+          severity: warning
+          service: querycraft
+      - uid: qc-daily-spend
+        title: "LLM spend above 1 USD in 24 h"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM audit.queries WHERE created_at > now() - interval '24 hours'"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [1.0]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: "Recorded LLM spend in the last 24 hours is above 1 USD (normal is cents)."
+          runbook: "Look for a loop or a burst of eval runs; the hard cap LLM_BUDGET_USD still stops all calls."
+        labels:
+          severity: warning
+          service: querycraft
+      - uid: qc-budget
+        title: "LLM budget 80% used"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM audit.queries"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [4.0]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: "Recorded all-time LLM spend is above 4 USD of the 5 USD budget."
+          runbook: "Decide whether to raise LLM_BUDGET_USD; at 5 USD the client refuses new calls."
+        labels:
+          severity: critical
+          service: querycraft
+      - uid: qc-eval-regression
+        title: "Eval accuracy below 90%"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT 100.0 * passed / total AS value FROM audit.eval_runs ORDER BY started_at DESC LIMIT 1"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: lt, params: [90]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: "The latest eval run scored below 90%."
+          runbook: "Run `querycraft eval-diff` to see which questions broke and what changed (git, prompt, glossary)."
+        labels:
+          severity: warning
+          service: querycraft

@@ -10,6 +10,7 @@ safety controls so model-generated SQL can never damage or overload the database
 
 - [Architecture](docs/ARCHITECTURE.md): end-to-end production design, request flow, SLOs, build plan
 - [Data model](docs/data-model.md): table relationship diagram and the join traps it explains
+- [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboard and alerts
 - [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
 
 ## Project layout
@@ -23,7 +24,14 @@ src/querycraft/
   catalog.py         schema description for the model, read from pg_catalog
   prompts.py         cache-friendly prompt: stable prefix (instructions, schema, glossary, examples) + question
   llm.py             provider-neutral LLM client (OpenRouter/Gemini/OpenAI/Mistral/Ollama): primary + backup model failover, structured output, $ budget cap
-  pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer
+  pipeline.py        question -> SQL -> guard -> execute -> repair -> plain-language answer (traced + audited)
+  audit.py           audit trail: every question, SQL attempt and LLM call in Postgres (append-only)
+  migrate.py         versioned migrations: audit database, least-privilege roles, tables
+  migrations/        numbered SQL migration files
+  tracing.py         OpenTelemetry spans exported to Langfuse; trace id on every question
+  evaluate.py        eval runs: score against gold SQL, keep every run (files + database), diff runs
+  redact.py          masks emails, phones, CPF/CNPJ, card numbers before storing or tracing
+  runinfo.py         git sha + prompt/glossary fingerprints stored with every answer
   loader.py          atomic, validated CSV -> Postgres loader
   eval_set.py        eval set schema + validation
   semantic.py        glossary + few-shot example schemas, term matching
@@ -35,10 +43,10 @@ sql/
 semantic/glossary.yaml     business definitions and known pitfalls
 semantic/examples.jsonl    few-shot examples (kept disjoint from the eval set)
 eval/seed_questions.jsonl  eval questions tagged by difficulty and pitfall
-eval/results/               latest live scorecard (JSON: SQL, answer, cost, latency per question)
+eval/results/              every eval run (runs/*.json), history.jsonl, latest.json
+observability/grafana/     Grafana data source, dashboard JSON and alert rules (provisioned as code)
 tests/                     unit + integration tests; fixtures/olist_sample = small CI dataset
 scripts/make_sample.py     rebuilds the CI sample from the full dataset
-scripts/seed_scorecard.py  runs the seed questions live and scores them against gold SQL (`make scorecard`)
 ```
 
 ## Safety model
@@ -105,6 +113,23 @@ reaches `LLM_BUDGET_USD` (default `5`), calls are refused before any request is 
 On OpenRouter the ledger records the cost OpenRouter reports for each call, so it matches your bill.
 A typical question costs about $0.001–0.002.
 
+### Audit, debugging, traces and dashboards
+
+Every question is recorded in an audit database, traced, and visible in Grafana.
+Details: [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
+
+```bash
+make migrate                                   # audit database + roles (once, and after upgrades)
+uv run querycraft history --status failed      # recent questions
+uv run querycraft show 5ece4c48                # every SQL attempt, LLM call, cost, versions, trace id
+uv run querycraft feedback 5ece4c48 down --note "wrong definition"
+make observability-up                          # Grafana at http://localhost:3001: dashboard + 6 alert rules
+```
+
+Traces go to **Langfuse Cloud** (free tier) when `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` /
+`LANGFUSE_PROJECT_ID` are set in `.env`; without them, trace ids are still generated and stored.
+Personal data (emails, phones, CPF, card numbers) is masked before anything is stored or traced.
+
 `make help` lists all commands. The loader can also run as a container:
 `docker compose --profile tools run --rm loader`.
 
@@ -127,19 +152,31 @@ If it still fails, use Docker Desktop → Troubleshoot → Restart, or "Reset to
 
 ## Live scorecard
 
-The 15 seed questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard`. It spends about $0.01, counted against the budget cap.
+The 15 seed questions asked end to end through the real system: question → LLM → guard → Postgres → plain-language answer. Run with `make scorecard` (= `querycraft eval`). It spends about $0.01, counted against the budget cap. **Every run is kept**: `eval/results/runs/`, one line per run in `eval/results/history.jsonl`, and in the audit database for the Grafana accuracy chart.
 
-**Latest run (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`): 15 / 15 passed.**
+**Latest run `f23c7bdc` (2026-12-25, OpenRouter, primary `openai/gpt-5.6-luna`): 15 / 15 passed.**
 
 | | |
 |---|---|
 | Passed | **15 / 15** (14 answered correctly, 1 ambiguous question correctly answered with a clarifying question) |
-| Cost | **$0.0089** total, about **$0.0006 per question** (2 LLM calls each) |
-| Latency | median 4.2 s, slowest 7.9 s per question (almost all of it LLM time) |
-| Self-repairs | 1 (q012: the first SQL failed, the error went back to the model, and the second attempt was right) |
-| Backup model used | 0 times (the primary was up for every call) |
+| Cost | **$0.0088** total, about **$0.0006 per question** (2 LLM calls each) |
+| Latency | median 4.1 s, slowest 9.8 s per question (almost all of it LLM time) |
+| Self-repairs / backup model used | 0 / 0 |
 
-| ID | Difficulty | Question | Result |
+**Run history** (`querycraft eval-history`):
+
+| Run | Score | Failed | What changed before this run |
+|---|---|---|---|
+| `ceea7297` | 14/15 | q014 | first live run: January growth computed against a 1-order December 2016 |
+| `361010e1` | 14/15 | q011 | glossary: `sparse_edge_months` pitfall (fixed q014) |
+| `0762ef1e` | 15/15 | – | glossary: exact `customer` definition |
+| `d1799270` | 13/15 | q007, q011 | **nothing**: same prompt and glossary hashes. Model variance, debugged with `querycraft show`: a repair introduced an `order_items` fan-out (q007) |
+| `cd169a2a` | 15/15 | – | AOV definition; q011 grades only the averages it asks for; plain-text answers (passed without a repair, so it didn't test the real fix) |
+| `f23c7bdc` | 15/15 | – | glossary: `order_items_fanout` pitfall, the real cause of the q007 miss |
+
+The first three runs were recorded before run storage existed and were imported from saved results (run fingerprints are partly unknown, see each file's `notes`). One earlier run was lost to an overwritten file, which is why runs are now append-only.
+
+| ID | Difficulty | Question | Latest |
 |---|---|---|---|
 | q001 | easy | How many orders are in the dataset? | ✅ |
 | q002 | easy | How many unique customers have placed an order? | ✅ |
@@ -152,18 +189,14 @@ The 15 seed questions asked end to end through the real system: question → LLM
 | q009 | easy | Which installment count is most common for credit card payments? | ✅ |
 | q010 | hard | What percentage of delivered orders arrived late? | ✅ |
 | q011 | hard | How does the average review score compare between late and on-time deliveries? | ✅ |
-| q012 | hard | What share of customers are repeat customers? | ✅ (after 1 repair) |
+| q012 | hard | What share of customers are repeat customers? | ✅ |
 | q013 | hard | Who are the top 10 sellers by revenue, and what is each one's average review score? | ✅ |
 | q014 | hard | What was the month-over-month revenue growth in 2017? | ✅ |
-| q015 | ambiguous | Show me the best sellers. | ✅ asked: merchants or products, by revenue or units sold? |
+| q015 | ambiguous | Show me the best sellers. | ✅ asked a clarifying question (which "best", ranked how?) |
 
 **How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior, for example a clarifying question.
 
-**Read this honestly.** 15 questions is a smoke test, not a benchmark. Three earlier runs each scored 14 / 15, and a different question missed each time:
-- One miss was a real data problem: January 2017 growth was computed against December 2016, a month with a single order (+1,101,718%). The fix is a new glossary pitfall about the nearly empty edge months.
-- The other two misses were reasonable alternative readings: one counted only customers with a valid order, and one counted reviewed orders instead of reviews. A sharper glossary definition fixed the first; the second passed on rerun.
-
-LLM output varies from run to run, which is why Phase C adds 150+ questions, repeated runs and a CI regression gate. The full per-question output (SQL, answer, cost, latency) is in [eval/results/seed_scorecard.json](eval/results/seed_scorecard.json).
+**Read this honestly.** 15 questions is a smoke test, not a benchmark. Across 6 runs the score went 14, 14, 15, 13, 15, 15, and run `d1799270` dropped two questions with no change at all. LLM output varies from run to run, which is why the next phase adds 150+ questions, repeated runs per question and a CI regression gate. The full per-question output (SQL, answer, cost, latency, query and trace ids) is in [eval/results/latest.json](eval/results/latest.json).
 
 ## Development
 
@@ -197,6 +230,7 @@ is a small derived subset used only for automated tests.
 - [x] Phase 1: schema, loader, glossary, seed eval set
 - [x] Phase A: hardening: env secrets, locked-down role, SQL guard, packaging, tests, CI, container
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
-- [ ] Phase C: eval harness: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
+- [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
+- [ ] Phase C2: eval at scale: stored expected results, execution accuracy, CI regression gate; grow eval set to 150+
 - [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

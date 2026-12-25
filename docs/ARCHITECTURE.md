@@ -162,12 +162,13 @@ Today, `querycraft load` is an atomic, validated batch load (Phase A). In a live
 
 ---
 
-## 6. Observability
+## 6. Observability (built in Phase C1, details in [OBSERVABILITY.md](OBSERVABILITY.md))
 
-- **Traces (OpenTelemetry):** one trace per question, with spans `auth`, `context`, `llm.generate`, `guard`, `explain`, `execute`, `llm.explain`. Exported to any OTel backend (for example Grafana Tempo or Honeycomb).
-- **Metrics:** request rate, error rate, p50/p95 latency per span, LLM tokens and cost, cache hit rate (prompt cache and result cache), guard rejections by reason, SQL error rate, repair rate, thumbs-down rate.
-- **Logs:** JSON (already built in `querycraft.log`) with the request id. Secrets are never logged (`SecretStr`).
-- **Alerts:** error rate > 5% for 5 min, p95 > 10 s, LLM 5xx spike, daily cost over budget, nightly eval drop.
+- **Audit trail (system of record):** a separate Postgres database, `querycraft_audit`. One row per question (who, when, question, SQL, answer, status, cost, latency, git sha, prompt and glossary fingerprints), plus every SQL attempt and every LLM call, including failed and failed-over ones. The app role can only INSERT and SELECT, so the log is append-only. The model's read-only role cannot connect to it. PII is redacted before storage, and retention is 90 days.
+- **Traces (OpenTelemetry → Langfuse):** one trace per question: `ask` → `llm.sql` → `sql.execute` → (repair) → `llm.answer`, with model, tokens, cost and errors on each step. The trace id is stored in the audit row, so the database, logs and trace viewer join on one id. The code depends only on OpenTelemetry; the backend is configuration.
+- **Metrics and alerts (Grafana):** a dashboard and 6 alert rules (failure rate, p95 latency, primary model failing, daily spend, budget, eval regression) read the audit database through a read-only role, and are provisioned from files. At Phase D traffic, request counters move to Prometheus `/metrics`.
+- **Eval runs:** every run is kept (`eval/results/runs/`, `history.jsonl`, `audit.eval_runs`) with its fingerprints. `querycraft eval-diff` shows fixed and broken questions and what changed.
+- **Logs:** JSON (`querycraft.log`) with query id and trace id. Secrets are never logged (`SecretStr`).
 
 ---
 
@@ -238,8 +239,9 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | Phase | Deliverables | Done when |
 |---|---|---|
 | **A: foundation** ✅ | secure role, SQL guard, safe executor, validated loader, package, tests, CI, container | 64 tests green, CI green |
-| **B: core engine** (built; live run pending) | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
-| **C: evaluation** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
+| **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
+| **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
+| **C2: evaluation at scale** | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
 | **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
@@ -258,3 +260,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 7 | uv + lockfile, non-root container | reproducible, secure builds | unpinned requirements.txt |
 | 8 | One OpenAI-compatible client for all providers, plus a hard $ budget | cheapest provider wins on eval; spend can't run away; no vendor lock-in | one vendor SDK per provider, or no spend control |
 | 9 | Client-side failover across two vendors' models, with cooldown | an outage or bad output degrades to the backup, not to an error; behaviour is testable and logged | relying only on the gateway's routing |
+| 10 | Audit trail in its own database, append-only by privilege | audits need a durable, queryable record nobody can rewrite; the model's SQL role can't even connect | audit only in traces or logs (sampled, short retention, vendor-held) |
+| 11 | Instrument with OpenTelemetry, export to Langfuse | LLM-aware trace viewer today, no lock-in tomorrow (exporter swap) | the Langfuse SDK directly in the code |
+| 12 | Grafana alerts on the audit DB instead of a metrics pipeline (for now) | one source of truth, no extra services at CLI scale; dashboards and rules are code and tested in CI | Prometheus + exporters before there is a server to scrape |
+| 13 | Fail open on audit write errors, loudly | an audit DB outage shouldn't take answers down; failures are logged with the query id | fail closed (right for regulated data, one-line change) |

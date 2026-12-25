@@ -7,7 +7,19 @@ Commands
   ask             answer a natural-language question (needs an LLM API key, see .env.example)
   schema          print the schema description the model sees
 
-Exit codes: 0 success, 1 check failed, 2 configuration or input error.
+Audit and debugging (audit database, see docs/OBSERVABILITY.md)
+  db migrate      create/upgrade the audit database, its roles and tables (admin)
+  history         recent questions (filter by --status, --user)
+  show ID         everything recorded for one question: SQL attempts, LLM calls, trace link
+  feedback ID     record a thumbs up/down for an answer
+  audit-prune     delete questions older than AUDIT_RETENTION_DAYS (admin)
+
+Evaluation (every run is kept)
+  eval            run the eval set end to end and score it (spends LLM budget)
+  eval-history    one line per past run
+  eval-diff A B   what changed between two runs (ids, 'latest', 'previous')
+
+Exit codes: 0 success, 1 check failed, 2 configuration or input error, 3 budget reached.
 """
 
 from __future__ import annotations
@@ -17,6 +29,7 @@ import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from querycraft import __version__
 from querycraft.config import ConfigError, get_settings
@@ -92,10 +105,16 @@ def _print_table(columns: list[str], rows: list[tuple[object, ...]], limit: int 
 def _cmd_ask(args: argparse.Namespace) -> int:
     import json
 
+    from querycraft.audit import RequestContext
     from querycraft.pipeline import build_engine
+    from querycraft.tracing import trace_url
 
-    engine = build_engine(get_settings())
-    result = engine.ask(args.question, explain=not args.no_explain)
+    settings = get_settings()
+    engine = build_engine(settings)
+    ctx = RequestContext(
+        source="cli", user_id=args.user or settings.querycraft_user, session_id=args.session
+    )
+    result = engine.ask(args.question, explain=not args.no_explain, ctx=ctx)
     if args.json:
         print(json.dumps(result.to_dict(), default=str, indent=2, ensure_ascii=False))
         return 0 if result.status != "failed" else 1
@@ -121,7 +140,163 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         f"tokens in/cached/out {u.input_tokens}/{u.cache_read_tokens}/{u.output_tokens}, "
         f"~${u.cost_usd:.4f}, {result.timings_ms.get('total', 0) / 1000:.1f}s"
     )
+    audited = "recorded" if result.audited else "NOT recorded (see log)"
+    print(
+        f"query id {result.query_id} ({audited}); debug: querycraft show {str(result.query_id)[:8]}"
+    )
+    link = trace_url(settings, result.trace_id)
+    print(f"trace {result.trace_id}" + (f"  {link}" if link else ""))
     return 0 if result.status != "failed" else 1
+
+
+# ------------------------------------------------------------------ audit commands
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    from querycraft.migrate import migrate
+
+    applied = migrate(get_settings())
+    log.info("audit database up to date", extra={"applied": applied or "nothing new"})
+    return 0
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    from querycraft.audit import recent_queries
+
+    rows = recent_queries(
+        get_settings().require_app_url(), limit=args.limit, status=args.status, user_id=args.user
+    )
+    for r in rows:
+        q = r["question"] if len(r["question"]) <= 70 else r["question"][:67] + "..."
+        print(
+            f"{str(r['id'])[:8]}  {r['created_at']:%Y-%m-%d %H:%M:%S}  {r['status']:8}  "
+            f"{r['source']:4}  ${float(r['cost_usd']):.4f}  "
+            f"{float(r['latency_ms'] or 0) / 1000:5.1f}s  {q}"
+        )
+    if not rows:
+        print("no questions recorded yet")
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    import json
+
+    from querycraft.audit import get_query
+    from querycraft.tracing import trace_url
+
+    settings = get_settings()
+    q = get_query(settings.require_app_url(), args.id)
+    if q is None:
+        log.error("no question with id '%s'", args.id)
+        return 1
+    if args.json:
+        print(json.dumps(q, default=str, indent=2, ensure_ascii=False))
+        return 0
+    print(f"id        {q['id']}")
+    print(
+        f"when      {q['created_at']}  ({q['source']}, user={q['user_id']}, env={q['environment']})"
+    )
+    print(f"question  {q['question']}")
+    print(f"status    {q['status']}  repairs={q['repairs']}  rows={q['row_count']}")
+    if q["answer"] or q["clarifying_question"]:
+        print(f"answer    {q['answer'] or q['clarifying_question']}")
+    if q["error"]:
+        print(f"error     {q['error']}")
+    print(
+        f"cost      ${float(q['cost_usd']):.6f}  llm_calls={q['llm_calls']}  "
+        f"tokens in/cached/out={q['input_tokens']}/{q['cached_tokens']}/{q['output_tokens']}"
+    )
+    print(f"latency   {q['latency_ms']} ms  {json.dumps(q['timings'])}")
+    print(
+        f"versions  app={q['app_version']} git={q['git_sha']} model={q['primary_model']} "
+        f"prompt={q['prompt_hash']} glossary={q['glossary_hash']}"
+    )
+    link = trace_url(settings, q["trace_id"])
+    print(f"trace     {q['trace_id']}" + (f"  {link}" if link else ""))
+    for a in q["attempts"]:
+        verdict = "ok" if a["stage"] is None else f"REJECTED at {a['stage']}: {a['error']}"
+        print(f"\n-- SQL attempt {a['n']} ({verdict})\n{a['sql']}")
+    print("\n-- LLM calls")
+    for c in q["calls"]:
+        state = "ok" if c["ok"] else f"FAILED: {c['error']}"
+        print(
+            f"  {c['n']}. {c['kind']:6} {c['model']:32} {state:8} "
+            f"in={c['input_tokens']} out={c['output_tokens']} ${float(c['cost_usd']):.6f} "
+            f"{c['latency_ms']} ms"
+        )
+    for f in q["feedback"]:
+        print(
+            f"\nfeedback  {'+1' if f['rating'] > 0 else '-1'} by {f['user_id']}: {f['note'] or ''}"
+        )
+    return 0
+
+
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    from querycraft.audit import add_feedback
+
+    settings = get_settings()
+    qid = add_feedback(
+        settings.require_app_url(),
+        args.id,
+        user_id=args.user or settings.querycraft_user,
+        rating=1 if args.rating == "up" else -1,
+        note=args.note,
+    )
+    log.info("feedback recorded", extra={"query_id": str(qid), "rating": args.rating})
+    return 0
+
+
+def _cmd_audit_prune(args: argparse.Namespace) -> int:
+    from querycraft.audit import prune
+
+    settings = get_settings()
+    days = args.days or settings.audit_retention_days
+    deleted = prune(settings, days)
+    log.info("audit retention applied", extra={"older_than_days": days, "deleted": deleted})
+    return 0
+
+
+# ------------------------------------------------------------------ eval commands
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from querycraft.evaluate import run_eval
+    from querycraft.pipeline import build_engine
+
+    settings = get_settings()
+    out = run_eval(build_engine(settings), settings, args.eval, notes=args.notes)
+    run = out["run"]
+    print(
+        f"\n{run['passed']}/{run['total']} passed, ${run['cost_usd']:.4f}, "
+        f"run {run['id'][:8]} saved to eval/results/"
+    )
+    return 0 if run["passed"] == run["total"] or not args.strict else 1
+
+
+def _cmd_eval_history(args: argparse.Namespace) -> int:
+    from querycraft.evaluate import load_history
+
+    rows = load_history()
+    for h in rows[-args.limit :]:
+        failed = ",".join(h["failed"]) or "-"
+        print(
+            f"{h['id'][:8]}  {h['started_at'][:16]}  {h['score']:>6}  ${h['cost_usd']:.4f}  "
+            f"git={h['git_sha'][:7]}  prompt={h['prompt_hash']}  glossary={h['glossary_hash']}  "
+            f"failed={failed}" + (f"  ({h['notes']})" if h.get("notes") else "")
+        )
+    if not rows:
+        print("no eval runs yet: run `querycraft eval`")
+    return 0
+
+
+def _cmd_eval_diff(args: argparse.Namespace) -> int:
+    from querycraft.evaluate import diff_runs, find_run
+
+    d = diff_runs(find_run(args.a), find_run(args.b))
+    print(f"score     {d['score'][0]} -> {d['score'][1]}")
+    print(f"cost      ${d['cost_usd'][0]:.4f} -> ${d['cost_usd'][1]:.4f}")
+    for k, (va, vb) in d["config_changes"].items():
+        print(f"changed   {k}: {va} -> {vb}")
+    print(f"fixed     {', '.join(d['fixed']) or '-'}")
+    print(f"broken    {', '.join(d['broken']) or '-'}")
+    print(f"failing   {', '.join(d['still_failing']) or '-'}")
+    return 1 if d["broken"] else 0
 
 
 def _cmd_schema(args: argparse.Namespace) -> int:
@@ -163,7 +338,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("question")
     p.add_argument("--json", action="store_true", help="print the full result as JSON")
     p.add_argument("--no-explain", action="store_true", help="skip the plain-language answer")
+    p.add_argument("--user", help="who is asking (default QUERYCRAFT_USER)")
+    p.add_argument("--session", help="group related questions into one session")
     p.set_defaults(func=_cmd_ask)
+
+    p = sub.add_parser("db", help="audit database administration")
+    dbsub = p.add_subparsers(dest="db_command", required=True)
+    m = dbsub.add_parser("migrate", help="create/upgrade the audit database (admin)")
+    m.set_defaults(func=_cmd_migrate)
+
+    p = sub.add_parser("history", help="recent questions from the audit trail")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--status", choices=["answered", "clarify", "refused", "failed"])
+    p.add_argument("--user")
+    p.set_defaults(func=_cmd_history)
+
+    p = sub.add_parser("show", help="everything recorded for one question")
+    p.add_argument("id", help="query id or a unique prefix of it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=_cmd_show)
+
+    p = sub.add_parser("feedback", help="thumbs up/down for an answer")
+    p.add_argument("id")
+    p.add_argument("rating", choices=["up", "down"])
+    p.add_argument("--note")
+    p.add_argument("--user")
+    p.set_defaults(func=_cmd_feedback)
+
+    p = sub.add_parser("audit-prune", help="delete old audit rows (admin)")
+    p.add_argument("--days", type=int, help="default AUDIT_RETENTION_DAYS")
+    p.set_defaults(func=_cmd_audit_prune)
+
+    p = sub.add_parser("eval", help="run the eval set end to end (spends LLM budget)")
+    p.add_argument("--eval", type=Path, default=DEFAULT_EVAL)
+    p.add_argument("--notes", help="free-text note stored with the run")
+    p.add_argument("--strict", action="store_true", help="exit 1 unless every question passes")
+    p.set_defaults(func=_cmd_eval)
+
+    p = sub.add_parser("eval-history", help="one line per past eval run")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=_cmd_eval_history)
+
+    p = sub.add_parser("eval-diff", help="compare two eval runs")
+    p.add_argument("a", nargs="?", default="previous")
+    p.add_argument("b", nargs="?", default="latest")
+    p.set_defaults(func=_cmd_eval_diff)
 
     p = sub.add_parser("schema", help="print the schema description the model sees")
     p.set_defaults(func=_cmd_schema)
@@ -178,7 +397,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"invalid configuration: {e}", file=sys.stderr)
         return 2
     configure_logging(settings.log_level, settings.log_format)
+    from querycraft.tracing import init_tracing, shutdown_tracing
 
+    init_tracing(settings)
+    try:
+        return _dispatch(args, settings)
+    finally:
+        shutdown_tracing()  # flush spans before the process exits
+
+
+def _dispatch(args: argparse.Namespace, settings: Any) -> int:
     try:
         code: int = args.func(args)
     except (ConfigError, LoadError, EvalSetError, FileNotFoundError) as e:

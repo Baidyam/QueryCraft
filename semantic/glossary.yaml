@@ -12,7 +12,7 @@ terms:
     synonyms: [sales, gmv, turnover, income]
 
   average_order_value:
-    definition: "Revenue divided by the number of distinct valid orders."
+    definition: "Revenue divided by the number of distinct valid orders that have at least one item (orders without items have no value and are excluded)."
     synonyms: [aov, average basket, average ticket]
 
   delivered_order:
@@ -41,6 +41,8 @@ terms:
 pitfalls:
   - id: customer_id_trap
     note: "Counting customer_id instead of customer_unique_id overcounts customers."
+  - id: order_items_fanout
+    note: "order_items has one row per item (112k rows for 98k orders). After joining it, COUNT(*) counts items, not orders: use COUNT(DISTINCT order_id)."
   - id: review_fanout
     note: "Joining reviews and items directly multiplies rows; aggregate one side first."
   - id: payment_fanout

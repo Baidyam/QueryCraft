@@ -1,0 +1,19 @@
+# Grafana reads the audit database through a SELECT-only, read-only role.
+apiVersion: 1
+datasources:
+  - name: QueryCraft audit
+    uid: querycraft-audit
+    type: grafana-postgresql-datasource
+    url: db:5432
+    user: grafana_reader
+    isDefault: true
+    editable: false
+    jsonData:
+      database: querycraft_audit
+      sslmode: disable          # traffic stays on the private compose network
+      postgresVersion: 1600
+      timescaledb: false
+      maxOpenConns: 5
+      timeInterval: 1m
+    secureJsonData:
+      password: $GRAFANA_DB_PASSWORD
