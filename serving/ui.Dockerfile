@@ -1,6 +1,6 @@
 # Streamlit UI image. It only talks to the API over HTTP: no database URLs,
 # no LLM key. Built by serving/compose.yaml (service "ui").
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
