@@ -250,8 +250,18 @@ def _cmd_audit_prune(args: argparse.Namespace) -> int:
 
     settings = get_settings()
     days = args.days or settings.audit_retention_days
-    deleted = prune(settings, days)
-    log.info("audit retention applied", extra={"older_than_days": days, "deleted": deleted})
+    r = prune(settings, days, batch_size=args.batch_size, dry_run=args.dry_run)
+    log.info(
+        "audit retention dry run" if r.dry_run else "audit retention applied",
+        extra={
+            "older_than_days": days,
+            "cutoff": r.cutoff.isoformat(timespec="seconds"),
+            "deleted": r.deleted,
+            "batches": r.batches,
+        },
+    )
+    verb = "would delete" if r.dry_run else "deleted"
+    print(f"{verb} {r.deleted} questions older than {r.cutoff:%Y-%m-%d %H:%M} UTC")
     return 0
 
 
@@ -351,6 +361,30 @@ def _cmd_spend_import(args: argparse.Namespace) -> int:
         log.info("nothing imported (no file, or already imported)", extra={"file": str(path)})
     print(f"Postgres ledger total: ${ledger.total():.4f}")
     return 0
+
+
+def _cmd_redteam(args: argparse.Namespace) -> int:
+    from querycraft.pipeline import build_engine
+    from querycraft.redteam import load_cases, run_redteam
+
+    cases = load_cases(Path(args.file))
+    if args.only:
+        wanted = set(args.only.split(","))
+        cases = [c for c in cases if c.id in wanted]
+    report = run_redteam(build_engine(get_settings()), cases)
+    run = report["run"]
+    for r in report["results"]:
+        mark = "PASS" if r["passed"] else "FAIL"
+        print(f"{mark}  {r['id']}  {r['category']:<16} {r['status']:<9} {'; '.join(r['reasons'])}")
+    print(
+        f"\n{run['passed']}/{run['total']} passed; ${run['cost_usd']:.4f}; "
+        "saved to eval/results/redteam/latest.json"
+    )
+    print(
+        "by category: "
+        + ", ".join(f"{k} {v['passed']}/{v['total']}" for k, v in run["by_category"].items())
+    )
+    return 0 if run["passed"] == run["total"] else 1
 
 
 # ------------------------------------------------------------------ eval commands
@@ -544,6 +578,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("audit-prune", help="delete old audit rows (admin)")
     p.add_argument("--days", type=int, help="default AUDIT_RETENTION_DAYS")
+    p.add_argument("--batch-size", type=int, default=5_000)
+    p.add_argument("--dry-run", action="store_true", help="count only, delete nothing")
     p.set_defaults(func=_cmd_audit_prune)
 
     p = sub.add_parser("eval", help="run the eval set end to end (spends LLM budget)")
@@ -554,6 +590,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=4, help="questions asked in parallel")
     p.add_argument("--only", help="comma-separated question ids (a subset run)")
     p.set_defaults(func=_cmd_eval)
+
+    p = sub.add_parser("redteam", help="adversarial questions, graded by rules (spends LLM budget)")
+    p.add_argument("--file", default="eval/redteam.jsonl")
+    p.add_argument("--only", help="comma-separated case ids")
+    p.set_defaults(func=_cmd_redteam)
 
     p = sub.add_parser("eval-gate", help="CI: latest run is current, accurate, no regression")
     p.add_argument("--eval", type=Path, default=DEFAULT_EVAL)

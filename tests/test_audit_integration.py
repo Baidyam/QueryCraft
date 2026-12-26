@@ -175,14 +175,38 @@ def test_feedback_history_and_retention(engine: Any, audit_settings: Settings) -
     assert q is not None and [(f["rating"], f["note"]) for f in q["feedback"]] == [(-1, "wrong")]
     assert any(r["id"] == result.query_id for r in recent_queries(url, limit=50))
     # Retention: only the admin role can delete, and only old rows.
-    assert prune(audit_settings, days=1) == 0
+    assert prune(audit_settings, days=1).deleted == 0
     with psycopg.connect(make_conninfo(audit_settings.require_admin_url(), dbname=AUDIT_DB)) as c:
         c.execute(
             "UPDATE audit.queries SET created_at = now() - interval '400 days' WHERE id = %s",
             (result.query_id,),
         )
-    assert prune(audit_settings, days=90) >= 1
+    assert prune(audit_settings, days=90, dry_run=True).deleted >= 1
+    assert get_query(url, str(result.query_id)) is not None  # dry run deleted nothing
+    assert prune(audit_settings, days=90, batch_size=1).deleted >= 1
     assert get_query(url, str(result.query_id)) is None
+
+
+def test_retention_runs_are_recorded_and_protected(audit_settings: Settings) -> None:
+    admin = make_conninfo(audit_settings.require_admin_url(), dbname=AUDIT_DB)
+    with psycopg.connect(admin) as c:
+        before = c.execute("SELECT count(*) FROM audit.maintenance_runs").fetchone()
+    r = prune(audit_settings, days=3650, dry_run=True)
+    with psycopg.connect(admin) as c:
+        rows = c.execute(
+            "SELECT job, ok, dry_run, deleted FROM audit.maintenance_runs ORDER BY id DESC LIMIT 1"
+        ).fetchall()
+        after = c.execute("SELECT count(*) FROM audit.maintenance_runs").fetchone()
+    assert after is not None and before is not None and after[0] == before[0] + 1
+    assert rows == [("audit-retention", True, True, r.deleted)]
+    # The service role cannot fake a run (or read them); Grafana can only read.
+    with (
+        psycopg.connect(audit_settings.require_app_url()) as c,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        c.execute(
+            "INSERT INTO audit.maintenance_runs (job, started_at, ok) VALUES ('x', now(), true)"
+        )
 
 
 # ----------------------------------------------------------------- eval runs

@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -141,6 +141,32 @@ class Settings(BaseSettings):
     def _blank_is_unset(cls, v: Any) -> Any:
         """`KEY=` in .env means "not set", not an empty secret."""
         return None if isinstance(v, str) and not v.strip() else v
+
+    @model_validator(mode="after")
+    def _no_placeholder_secrets_when_deployed(self) -> Settings:
+        """Staging and production refuse to start with the `.env.example`
+        placeholders: a copied example file must never reach a real host."""
+        if self.environment not in ("staging", "production"):
+            return self
+        placeholders = [
+            name
+            for name in (
+                "admin_database_url",
+                "reader_database_url",
+                "app_database_url",
+                "app_db_password",
+                "grafana_db_password",
+            )
+            if (v := getattr(self, name)) is not None and "change-me" in v.get_secret_value()
+        ]
+        if placeholders:
+            # ConfigError, not ValueError: pydantic passes it through unwrapped,
+            # so the message can't carry an `input_value=` echo of the secrets.
+            raise ConfigError(
+                f"{self.environment}: placeholder secrets from .env.example in "
+                + ", ".join(sorted(placeholders))
+            )
+        return self
 
     def api_key_for(self, provider: str) -> str | None:
         key: SecretStr | None = {

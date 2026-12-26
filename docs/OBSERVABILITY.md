@@ -27,7 +27,8 @@ the audit row, and included in the `ask finished` log line.
 | **Audit**: who asked what, when, what SQL ran, what answer they got | Postgres `audit` schema (`querycraft_audit` database) | Durable, queryable with SQL, append-only by privilege, under our control. The system of record. |
 | **Debugging one question**: every SQL attempt, rejection reason, LLM call, tokens, cost, timings | `querycraft show <id>` (audit DB) + the Langfuse trace | `show` works offline; Langfuse adds the full prompts and model outputs on a timeline. |
 | **Traces**: step-by-step timing of each question | Langfuse (via OpenTelemetry) | Purpose-built LLM trace viewer: generations with model, tokens, cost; filter by user, session, release, prompt version. |
-| **Metrics and alerts**: rates, latency, cost, failover, eval accuracy | Grafana on the audit DB | Dashboards and alert rules are code in this repo; no extra metrics pipeline needed at this scale. |
+| **Question metrics and alerts**: answer rates, latency, cost, failover, eval accuracy | Grafana on the audit DB | Exact, per question, joinable with everything else in the audit trail. Dashboards and alert rules are code in this repo. |
+| **Service metrics and alerts**: is the API up, HTTP errors and latency, cache, pool saturation, Redis and DB errors | Prometheus scraping the API, alerts in Grafana | Cheap counters at full traffic, and they still work when the audit DB is the thing that's broken (§7). |
 | **Eval history**: did a change make things better or worse? | `eval/results/` (in git) + `audit.eval_runs` | Files are reviewable in pull requests; the database feeds the Grafana accuracy chart. |
 | **Logs**: what the process did | JSON lines on stderr (`LOG_FORMAT=json`) | Ship to any aggregator; each line carries query and trace ids. |
 
@@ -72,6 +73,21 @@ modified. Integration tests check every one of these walls.
   stored or sent to Langfuse. The question still goes to the LLM as typed.
 * `querycraft audit-prune` (admin) deletes questions older than
   `AUDIT_RETENTION_DAYS` (default 90); attempts, calls and feedback cascade.
+  * **Scheduled daily** as a one-shot job (`docker compose --profile tools run
+    --rm retention`, a platform cron or a Kubernetes CronJob: [DEPLOY.md](DEPLOY.md#scheduled-jobs)).
+  * **Batched:** 5,000 rows per transaction (`--batch-size`), cutoff fixed at
+    the start, so a large backlog never holds long locks and the loop ends
+    while new questions keep arriving. `--dry-run` only counts.
+  * **Recorded:** every run, failed ones too, appends a row to
+    `audit.maintenance_runs` (cutoff, rows deleted, error). Only the admin role
+    writes it; the service role can't fake a run; Grafana reads it.
+  * **Alerted:** *Audit rows past retention* (critical) fires when the oldest
+    question is more than 92 days old, which is what actually matters, whether
+    the job is missing, failing or too slow. *Audit retention job failed*
+    (warning) fires on a failed last run.
+  * **Kept on purpose:** eval runs (small, the accuracy history) and the spend
+    ledger (`billing.llm_spend`): the budget is the sum of its rows, so
+    deleting old rows would hand spent money back.
 * Secrets are never logged (`SecretStr`), and Langfuse receives no API keys or
   database URLs.
 
@@ -214,21 +230,73 @@ code, and the UI cannot edit them.
 | Primary model failing | > 30% of LLM calls failed or used the backup in 15 min (min 5) | warning |
 | LLM spend above 1 USD in 24 h | recorded spend in the last 24 h > 1 USD | warning |
 | LLM budget 80% used | all-time recorded spend > 4 USD (of 5) | critical |
+| Audit rows past retention | oldest stored question > 92 days old | critical |
+| Audit retention job failed | latest `audit-prune` run recorded an error | warning |
 | Eval accuracy below 90% | latest eval run < 90% | warning |
 
 Each alert has a runbook annotation that says what to check first. Firing alerts
-show under *Alerting → Alert rules*. To get notified, add a contact point
-(Slack, email, Discord, webhook) in Grafana, or provision one next to the rules.
+show under *Alerting → Alert rules*. Notifications go to the provisioned contact
+point `querycraft-oncall` (`provisioning/alerting/contact-points.yaml`): a
+webhook to `ALERT_WEBHOOK_URL`, grouped by alert, repeated every 4 h while
+firing. Unset, alerts still fire in Grafana and failed deliveries are logged.
 
 **Tested in CI:** every dashboard and alert query runs against a freshly
 migrated audit database as `grafana_reader`, so a broken panel query fails the
 build. The alert path was also tested end to end: 6 synthetic failures took the
 failure-rate rule to `pending` within 20 seconds.
 
-## 7. What a larger deployment would add
+## 7. Prometheus: service metrics and API alerts
 
-* **Prometheus metrics** from the Phase D API (`/metrics`): request counters
-  and latency histograms at full traffic, without querying the audit table.
+The audit DB answers "how good are the answers". It can't answer "is the
+service up" when the audit DB itself is down, and querying it per request
+doesn't scale. So the API also exports Prometheus metrics.
+
+```bash
+make api-up observability-up   # Prometheus on http://localhost:9090, scraping api:9100
+```
+
+**Where:** a separate port (`METRICS_PORT`, 9100 in the containers) on the
+private network only, never the public API port: metrics reveal traffic,
+routes and error rates. With `METRICS_PORT=0` (the default outside
+containers), nothing is exported. The server starts in about 0.5 s; Python's
+standard one did a reverse DNS lookup at startup that took 35 s here
+([log 43](ENGINEERING_LOG.md)).
+
+| Metric | Labels | What for |
+|---|---|---|
+| `querycraft_http_requests_total` | route, method, status | traffic, 5xx ratio, 429s |
+| `querycraft_http_request_duration_seconds` | route | latency histograms (p50/p95) |
+| `querycraft_ask_total` | status, source (llm, cache, coalesced) | answer outcomes, cache share |
+| `querycraft_cache_events_total` | event (hit, miss, coalesced, stored, evicted, …) | cache health, single-flight |
+| `querycraft_llm_cost_usd_total` | | spend rate |
+| `querycraft_dependency_errors_total` | dependency (redis, audit_db, reader_db) | failing-open events that users don't see |
+| `querycraft_db_pool_size`, `_available`, `_requests_waiting` | pool (reader, app) | saturation |
+
+Labels use the **route template** (`/v1/queries/{query_id}`), never the raw
+path, so ids can't blow up the number of time series; unknown paths are
+labelled `unmatched`.
+
+**API alert rules** (`provisioning/alerting/querycraft-api-rules.yaml`, on the
+Prometheus data source):
+
+| Alert | Fires when | For | Severity |
+|---|---|---|---|
+| API down or not scraped | `up` is 0 | 1 min | critical |
+| API 5xx ratio above 5% | over 5 min, with at least 10 requests | 5 min | critical |
+| Slow /v1/ask | p95 > 30 s over 10 min | 10 min | warning |
+| Database pool saturated | requests waiting for a connection | 2 min | warning |
+| Redis or database errors | any dependency error in 5 min | 5 min | warning |
+| Many requests rate-limited | > 50 429s on /v1/ask in 10 min | at once | warning |
+
+Thresholds come from the load test ([LOADTEST.md](LOADTEST.md)): one instance
+handles about 25 uncached questions/s with p95 under 3 s (simulated LLM), and
+real-model p95 is 9.5 s, so 30 s means something is wrong, not just busy.
+Unit tests check that metrics are not served on the public port, that labels
+use route templates, that every alert rule only uses metrics the API exports,
+and that the contact point reads its URL from the environment.
+
+## 8. What a larger deployment would add
+
 * A **separate audit cluster** (or managed database) with backups and
   point-in-time recovery; here it is a separate database in the same container.
 * **Log shipping** (Loki, Elasticsearch or a cloud logging service) for the

@@ -50,3 +50,23 @@ def test_json_formatter_includes_extra_fields() -> None:
 def test_console_formatter_is_readable() -> None:
     line = ConsoleFormatter().format(_record(table="orders"))
     assert line == "INFO    loaded table  table=orders"
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_deployed_environments_refuse_placeholder_secrets(environment: str) -> None:
+    with pytest.raises(ConfigError, match="placeholder secrets") as e:
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            environment=environment,
+            reader_database_url="postgresql://r:change-me-reader@db/olist",
+            app_db_password="change-me-app",
+        )
+    assert "change-me" not in str(e.value)  # names the setting, never the value
+    assert "app_db_password" in str(e.value) and "reader_database_url" in str(e.value)
+
+
+def test_development_allows_placeholders() -> None:
+    s = Settings(  # type: ignore[call-arg]
+        _env_file=None, environment="development", app_db_password="change-me-app"
+    )
+    assert s.environment == "development"
