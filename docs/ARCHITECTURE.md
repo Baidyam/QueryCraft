@@ -29,6 +29,23 @@
 
 ## 2. System overview
 
+![QueryCraft system design](images/system-design.svg)
+
+How to read it:
+* **A, online request path:** the path a question takes. A cache hit returns
+  at once and is still audited; a miss goes to the engine. The model's SQL is
+  checked by the guard before anything runs.
+* **B, controlled execution:** what the engine may use: prompt context, the
+  model gateway (budget, failover) and the safe executor (read-only role, cost
+  gate, timeout). Ambiguous questions go back to the person (amber).
+* **C, state:** Redis, the audit DB, keys and the spend ledger, the data
+  loader, secrets and roles.
+* **D, operations:** observability, evaluation, reliability, release.
+
+Source: `scripts/make_system_design.py` (regenerate with
+`python scripts/make_system_design.py > docs/images/system-design.svg`).
+The diagram below is the earlier, simpler flow.
+
 ```mermaid
 flowchart LR
   U[User / web UI] -->|HTTPS + API key or JWT| GW[API service<br/>FastAPI]

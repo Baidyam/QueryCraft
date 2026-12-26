@@ -6,6 +6,10 @@ Natural-language analytics over the Olist Brazilian e-commerce dataset
 (~100k orders, 9 tables, 1.5M rows), with a custom evaluation set and layered
 safety controls so model-generated SQL can never damage or overload the database.
 
+![QueryCraft system design: request path, controlled execution, state, operations](docs/images/system-design.svg)
+
+*Full system design. Every number on it is measured or configured in this repo; details in [ARCHITECTURE.md](docs/ARCHITECTURE.md).*
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md): end-to-end production design, request flow, SLOs, build plan
