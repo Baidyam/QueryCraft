@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -52,11 +52,11 @@ jobs:
       TEST_READER_DATABASE_URL: postgresql://text2sql_reader:ci-reader-pw@localhost:5432/olist
       TEST_REDIS_URL: redis://localhost:56379/0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # Uses the real compose file and init scripts, exactly as developers do.
       - name: Start Postgres and a throwaway Redis
         run: docker compose --profile test up -d --wait db redis-test
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
