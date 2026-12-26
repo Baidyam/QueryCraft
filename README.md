@@ -14,7 +14,8 @@ safety controls so model-generated SQL can never damage or overload the database
 - [Streamlit UI](docs/UI.md): design, automatic charts, security, running it
 - [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboards, Prometheus metrics and alerts, retention
 - [Load test](docs/LOADTEST.md): how much one instance handles, what limited it, what was fixed
-- [Scaling](docs/SCALING.md): who uses an internal tool like this, sizing for a very large company, stages and the signals that trigger each
+- [Run and record a demo](docs/DEMO.md): start everything on a Mac, a 4-minute demo script, screen recording
+- [Scaling](docs/SCALING.md): who uses an internal tool like this, sizing for a very large company, what gets hard at that scale, stages and the signals that trigger each
 - [Release and deploy](docs/DEPLOY.md): scanned images on GHCR, staging and production, migrations, rollback, scheduled jobs
 - [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
 

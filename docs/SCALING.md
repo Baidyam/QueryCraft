@@ -50,7 +50,119 @@ peak with room to spare. Request volume is not the problem. These are:
 | **LLM cost and provider rate limits** | At the measured **$0.00055 per question** (gpt-5.6-luna, eval run of 495 questions, repairs included), 50,000 questions/day ≈ **$27/day, ~$600/month**, less with cache hits. That's cheap next to analyst time, but providers cap tokens per minute. |
 | **Trust** | At thousands of users, wrong answers spread. Feedback, eval and review processes matter more than throughput. |
 
-## 2. What the current build already handles
+Each of these is explained in §2, with what to build for it.
+
+## 2. What actually gets hard at a big company
+
+At company scale the API is the easy part. These are the problems that decide
+whether an internal text-to-SQL tool succeeds, roughly in the order you hit them.
+For each: what it looks like, why it's hard, what to build, and how to know it works.
+
+### 2.1 Who may see which data
+* **Looks like:** a category manager asks about seller margins, which only
+  finance may see. Or an HR table sits in the same warehouse as sales data.
+* **Why it's hard:** today one shared read-only role reads all 9 tables, which
+  is honest for a public, anonymised dataset. At a company, permissions live in
+  the warehouse and in the identity system, and they differ per person, team,
+  row (region, seller) and column (salary, personal data). A prompt saying
+  "don't show salaries" is not a control: the model is not the security boundary.
+* **Build:** SSO login; every query runs *as the user* (OAuth token passthrough
+  or assuming a per-user role), so the warehouse's own row- and column-level
+  security applies. Show the model only the tables and columns the user may
+  read. Cache answers per permission scope, never globally.
+* **Know it works:** red-team cases per sensitive table (asked by a user
+  without access must fail at the warehouse, not at the prompt), and an
+  audit query: "every answered question ran with the asker's identity".
+
+### 2.2 Schema size
+* **Looks like:** thousands of tables, many with similar names
+  (`orders`, `orders_v2`, `orders_daily_snapshot`), deprecated ones nobody
+  removed, and columns named `amt2`.
+* **Why it's hard:** the whole Olist schema fits in a ~2,600-token prompt. A
+  real warehouse doesn't fit, and when the model sees the wrong candidate
+  tables, it writes confident, valid, wrong SQL.
+* **Build:** a searchable catalog of tables, columns, descriptions, owners and
+  example questions (embeddings + keyword search); send the model the few
+  relevant tables per question. Prefer curated, documented tables (a semantic
+  layer or "gold" marts) over raw ones. Table owners maintain descriptions.
+* **Know it works:** the eval set per domain; track "right tables retrieved"
+  separately from "right answer", so a retrieval miss isn't mistaken for a model error.
+
+### 2.3 What a metric means
+* **Looks like:** "revenue" means gross merchandise value to one team, net of
+  returns to another, and excludes taxes for finance. "Active customer" has
+  three definitions.
+* **Why it's hard:** the SQL can be perfect and the answer still wrong for the
+  asker. This is the most common real failure, and the hardest to see.
+* **Build:** the glossary (already here: 9 terms, 8 pitfalls) grows into owned,
+  versioned metric definitions per domain, or reads from the company's
+  semantic layer (dbt metrics, LookML, Cube). The answer states which
+  definition it used. Ambiguous questions get a clarifying question (already
+  built) instead of a guess.
+* **Know it works:** eval questions for each definition; the clarify rate per
+  domain in Grafana.
+
+### 2.4 The warehouse's capacity and cost
+* **Looks like:** a question scans 4 TB, costs real money on BigQuery or
+  Snowflake, and slows dashboards everyone else depends on.
+* **Why it's hard:** our cost gate uses Postgres's planner estimate. Each
+  warehouse has its own estimate (bytes scanned, credits), and queries over
+  big tables take minutes, not milliseconds.
+* **Build:** a dry-run cost check per warehouse (bytes-scanned limit), a
+  separate warehouse/queue for this tool with its own quota, partition filters
+  required on big tables (e.g. a date range), result caching, and a job queue
+  for long queries (submit, then get notified).
+* **Know it works:** warehouse cost per question and per team, reported from
+  the audit trail; queries refused by the cost check, visible on a dashboard.
+
+### 2.5 Trust and correctness at scale
+* **Looks like:** a wrong number ends up in a business review deck. People stop
+  trusting the tool after one bad answer, or worse, keep trusting it.
+* **Why it's hard:** at 50,000 questions a day, even 97% accuracy is 1,500
+  wrong answers a day, and most are never reported.
+* **Build:** always show the SQL and the tables used (built); thumbs-down
+  evicts the cached answer (built); reviewed thumbs-down answers become eval
+  questions; "verified" answers for common questions, marked by a domain
+  owner; confidence signals (repairs needed, clarifications skipped); clear
+  wording that results are a starting point for decisions above a threshold.
+* **Know it works:** eval accuracy per domain over time (Grafana alert
+  exists), negative-feedback rate per domain, time from report to fix.
+
+### 2.6 Compliance, privacy and audit
+* **Looks like:** questions themselves contain personal data ("orders for
+  customer jane@…"), legal asks who saw a dataset last March, a data
+  deletion request arrives.
+* **Why it's hard:** an audit trail is also a store of personal data.
+* **Build:** already here: PII redaction before storage, append-only audit,
+  90-day retention with alerts. Next: retention set per data classification,
+  audit export to the company's security tooling (SIEM), access reviews of
+  who may use which domain, and data-deletion handling for the audit store.
+* **Know it works:** the retention alerts (built), periodic access reviews,
+  a documented answer to "who saw X" from the audit trail.
+
+### 2.7 LLM cost, rate limits and vendor risk
+* **Looks like:** the provider's tokens-per-minute cap hits during quarter
+  close; a model update changes behavior; a vendor outage stops the tool.
+* **Why it's hard:** cost per question is low ($0.00055 measured), so the
+  risk is limits and changes, not the bill.
+* **Build:** provider failover (built), a second provider with headroom,
+  per-team budgets (the ledger already records each call), pin model versions
+  and re-run the eval before any model change (the CI gate does this), and a
+  cheaper model for easy questions only where the eval says it holds.
+* **Know it works:** failover rate and spend in Grafana (built); eval run
+  before and after every model change.
+
+### 2.8 Ownership and operations
+* **Looks like:** ten teams want their data added; nobody owns the glossary;
+  questions about the tool land on one engineer.
+* **Why it's hard:** an internal tool used by thousands is a product, with
+  on-call, onboarding and roadmap, not a side project.
+* **Build:** a domain onboarding checklist (tables, descriptions, glossary,
+  eval questions, owner, permission model); on-call using the alerts and
+  runbooks that already exist; usage and accuracy reports per domain.
+* **Know it works:** a domain isn't launched until its eval set passes the gate.
+
+## 3. What the current build already handles
 
 | Concern | Built | Good up to |
 |---|---|---|
@@ -63,7 +175,7 @@ peak with room to spare. Request volume is not the problem. These are:
 | Visibility | Audit trail, Langfuse traces, Grafana on the audit DB, Prometheus service metrics, 14 alerts | tens of millions of audit rows (see triggers) |
 | Retention | Daily batched prune, recorded and alerted | fine |
 
-## 3. Stages
+## 4. Stages
 
 ### Stage 0: demo / one team (now)
 One host, Docker Compose, Postgres + Redis in containers, API keys. Fine for a
@@ -115,7 +227,7 @@ The real work is here, and it's about data, not traffic:
 * Multi-region only if users or data residency require it; an internal tool
   usually lives in one region.
 
-## 4. Triggers: the signal that says "do the next step"
+## 5. Triggers: the signal that says "do the next step"
 
 | Signal (where you see it) | Threshold | Action |
 |---|---|---|
@@ -130,7 +242,7 @@ The real work is here, and it's about data, not traffic:
 | Eval accuracy (Grafana) | drops as tables are added | schema retrieval, glossary work |
 | A team needs data others mustn't see | first such request | per-user permissions (stage 2); don't fake it with prompts |
 
-## 5. What we deliberately don't build now
+## 6. What we deliberately don't build now
 
 | Not now | Why it's fine | Built when |
 |---|---|---|

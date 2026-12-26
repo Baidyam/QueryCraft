@@ -455,6 +455,19 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** YAML validated locally and action inputs checked against each pinned version, plus 2 config tests (placeholders refused without echoing values; development allows them). **Not yet run on GitHub:** the first run happens on merge to main, and the first Trivy scan may flag base-image packages, which is the intended behavior.
 - **Interview angle:** "A deploy isn't done when the platform says OK. It's done when the new commit answers `/healthz` and the smoke test passes. Build, scan, then push: a vulnerable image never reaches the registry."
 
+### 47. Full-stack check before the demo: unbounded logs, a Makefile that needed uv
+- **Goal:** run every service together on the Mac for the first time since metrics, retention and the release work, before recording a demo.
+- **Found:**
+  - **Container logs had no limit.** Docker's default `json-file` driver keeps logs forever, so a long-running API fills the disk. All six long-running services now rotate at 3 × 10 MB.
+  - **Every `make` target failed without `uv`** (`make: uv: No such file or directory`). This Mac has the project's `.venv` but not `uv`. The Makefile now uses `uv run` when uv exists and the `.venv` otherwise.
+- **Verified live:**
+  - Migration 005 applied to the dev audit DB.
+  - Containers built and healthy. `/healthz` reports the commit; `/readyz` reports ready, with both pools. `/v1/ask` without a key returns 401. The demo key authenticates (404 on an unknown query id, no LLM call).
+  - **First live check of the provisioning:** Grafana loaded both data sources, the dashboard, the contact point and all 14 alert rules, all healthy with no evaluation errors. Prometheus scrapes the API (`up`), and pool gauges read reader 2, app 1.
+  - Log rotation confirmed on the running API container.
+  - No paid question was sent.
+- **Interview angle:** "Tests prove the parts; starting the whole stack together is still the only way to find what lives between them, like a log driver default or a tool that's on CI but not on your laptop."
+
 ---
 
 ## Template for new entries

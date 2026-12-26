@@ -23,6 +23,11 @@ services:
       timeout: 5s
       retries: 20
     restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
   # Throwaway database for integration tests (`make test-integration`).
   # Separate from `db` so tests never overwrite your loaded data. Data lives in

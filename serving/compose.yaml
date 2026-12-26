@@ -22,6 +22,11 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
   # http://localhost:8000/docs
   api:
@@ -72,6 +77,11 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
   # Streamlit UI: http://localhost:8501
   # Talks only to the API. With UI_API_KEY set (create one with
@@ -101,3 +111,8 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
