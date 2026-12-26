@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard migrate observability-up observability-down
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard migrate observability-up observability-down serve ui api-up api-down
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -49,18 +49,31 @@ observability-up:  ## Start Grafana (dashboards + alerts on the audit database)
 observability-down:  ## Stop Grafana
 	docker compose -f docker-compose.yml -f observability/compose.yaml stop grafana
 
+serve:  ## Run the HTTP API locally (http://127.0.0.1:8000/docs)
+	uv run querycraft serve
+
+ui:  ## Run the Streamlit UI locally against the API (http://localhost:8501)
+	uv run streamlit run src/querycraft/ui/streamlit_app.py
+
+api-up:  ## Build and start the API, Redis and the Streamlit UI in containers
+	GIT_SHA=$$(git rev-parse --short=12 HEAD) docker compose -f docker-compose.yml -f serving/compose.yaml up -d --build --wait api ui
+
+api-down:  ## Stop the API, Redis and UI containers
+	docker compose -f docker-compose.yml -f serving/compose.yaml stop ui api redis
+
 test:  ## Unit tests (no database needed)
 	uv run pytest -m "not integration"
 
 TEST_DB_ENV = TEST_ADMIN_DATABASE_URL=postgresql://admin:test-admin-pw@localhost:55432/olist \
-              TEST_READER_DATABASE_URL=postgresql://text2sql_reader:test-reader-pw@localhost:55432/olist
+              TEST_READER_DATABASE_URL=postgresql://text2sql_reader:test-reader-pw@localhost:55432/olist \
+              TEST_REDIS_URL=redis://localhost:56379/0
 
 test-integration:  ## Integration tests on a throwaway database (never touches `db`)
-	docker compose --profile test up -d --wait db-test
+	docker compose --profile test up -d --wait db-test redis-test
 	$(TEST_DB_ENV) uv run pytest -m integration
 
-test-db-down:  ## Remove the throwaway test database
-	docker compose --profile test rm -sf db-test
+test-db-down:  ## Remove the throwaway test database and Redis
+	docker compose --profile test rm -sf db-test redis-test
 
 ask:  ## Ask a question: make ask Q="What is the average order value?"
 	uv run querycraft ask "$(Q)"

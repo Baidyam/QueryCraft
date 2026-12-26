@@ -19,8 +19,9 @@ Design points:
   and retried once if it doesn't match.
 * Prompt layout keeps the stable prefix first, so providers with automatic
   prefix caching (OpenAI, Gemini) can reuse it.
-* Spending guard: every call is priced and recorded in a ledger file; calls are
-  refused once the budget is reached.
+* Spending guard: every call is priced and recorded in a ledger (a JSON file for
+  one process, or billing.llm_spend in Postgres, shared by every process);
+  calls are refused once the budget is reached.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from querycraft import tracing
 from querycraft.config import ConfigError, Settings
+from querycraft.pools import Connector, direct
 from querycraft.redact import redact
 
 log = logging.getLogger(__name__)
@@ -151,6 +153,12 @@ class BudgetExceededError(LLMError):
     """The recorded LLM spend has reached LLM_BUDGET_USD."""
 
 
+class BudgetCheckUnavailableError(BudgetExceededError):
+    """The spend total couldn't be read. Treated like an exhausted budget (no
+    call is made): spending money without knowing the total is the wrong
+    direction to fail."""
+
+
 @dataclass
 class Usage:
     input_tokens: int = 0
@@ -246,11 +254,17 @@ def usage_from_response(
 _LEDGER_LOCK = threading.Lock()
 
 
+class Ledger(Protocol):
+    def total(self) -> float: ...
+    def check(self) -> None: ...
+    def record(self, model: str, usage: Usage) -> None: ...
+
+
 class SpendLedger:
     """Running total of LLM spend, persisted to a small JSON file.
 
-    Good enough for a single-user CLI. A multi-instance service would keep this
-    in the app database or Redis instead (docs/ARCHITECTURE.md, Phase D).
+    Good enough for one process on one machine (LLM_SPEND_STORE=file). Several
+    processes or API instances use PostgresSpendLedger, so they share one total.
     """
 
     def __init__(self, path: Path, budget_usd: float) -> None:
@@ -286,6 +300,107 @@ class SpendLedger:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2))
         tmp.replace(self.path)  # atomic: never leaves a half-written ledger
+
+
+class PostgresSpendLedger:
+    """Spend shared by every process: one appended row per LLM call in
+    billing.llm_spend (migration 004), total = SUM.
+
+    * check(): fails closed. If the total can't be read, no call is made
+      (BudgetCheckUnavailableError, which the API maps to 503).
+    * record(): the money is already spent, so a failed insert must not hide
+      the answer. It is logged as an error with the amount; the call's cost is
+      also in audit.llm_calls.
+    * Concurrency: calls that pass check() at the same moment can each go
+      ahead, so the budget can be overshot by at most (calls in flight) x
+      (the cost of one call, capped by LLM_MAX_TOKENS): cents, not dollars.
+      A hard cap would reserve the worst-case cost before each call; not worth
+      it at this scale (docs/ARCHITECTURE.md, ADR 22).
+    """
+
+    def __init__(self, connector: Connector, budget_usd: float) -> None:
+        self.connect = connector
+        self.budget_usd = budget_usd
+
+    def total(self) -> float:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM billing.llm_spend"
+            ).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def check(self) -> None:
+        try:
+            spent = self.total()
+        except Exception as e:
+            log.error("spend check failed", extra={"error": f"{type(e).__name__}: {e}"})
+            raise BudgetCheckUnavailableError(
+                "LLM budget check unavailable (spend ledger unreachable); no call made"
+            ) from e
+        if spent >= self.budget_usd:
+            raise BudgetExceededError(
+                f"LLM budget reached: ${spent:.4f} spent of ${self.budget_usd:.2f} "
+                "(raise LLM_BUDGET_USD)"
+            )
+
+    def record(self, model: str, usage: Usage) -> None:
+        try:
+            with self.connect() as conn:
+                conn.execute(
+                    "INSERT INTO billing.llm_spend (model, calls, cost_usd) VALUES (%s, %s, %s)",
+                    (model, usage.calls, usage.cost_usd),
+                )
+        except Exception as e:
+            log.error(
+                "spend record failed",
+                extra={
+                    "model": model,
+                    "usd": usage.cost_usd,
+                    "error": f"{type(e).__name__}: {e}",
+                },
+            )
+
+    def import_file(self, path: Path) -> float:
+        """Carry a JSON spend file's total over, once (idempotent per file name).
+        Returns the amount imported (0.0 if already imported or no file)."""
+        if not path.exists():
+            return 0.0
+        data = json.loads(path.read_text())
+        by_model: dict[str, float] = data.get("by_model") or {}
+        if not by_model and data.get("total_usd"):
+            by_model = {"unknown": float(data["total_usd"])}
+        source = f"import:{path.name}"
+        biggest = max(by_model, key=lambda m: by_model[m]) if by_model else None
+        with self.connect() as conn:
+            # Serialize concurrent imports, then check: imports happen once. An
+            # advisory lock, because LOCK TABLE would need UPDATE/DELETE rights
+            # the append-only role doesn't have.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('querycraft:spend-import'))")
+            if conn.execute(
+                "SELECT 1 FROM billing.llm_spend WHERE source = %s LIMIT 1", (source,)
+            ).fetchone():
+                return 0.0
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO billing.llm_spend (model, calls, cost_usd, source)"
+                    " VALUES (%s, %s, %s, %s)",
+                    [
+                        # The file doesn't split calls by model: all on the biggest.
+                        (m, int(data.get("calls", 0)) if m == biggest else 0, cost, source)
+                        for m, cost in by_model.items()
+                    ],
+                )
+        return round(sum(by_model.values()), 9)
+
+
+def make_ledger(settings: Settings, connector: Connector | None = None) -> Ledger:
+    """The ledger LLM_SPEND_STORE asks for. `connector` lets the HTTP service
+    share its connection pool; otherwise each use opens a connection."""
+    if settings.llm_spend_store == "postgres":
+        return PostgresSpendLedger(
+            connector or direct(settings.require_app_url()), settings.llm_budget_usd
+        )
+    return SpendLedger(Path(settings.llm_spend_file), settings.llm_budget_usd)
 
 
 @dataclass
@@ -334,12 +449,13 @@ class OpenAICompatibleClient:
         settings: Settings,
         client: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
+        ledger: Ledger | None = None,
     ) -> None:
         self.settings = settings
         self.provider = PROVIDERS[settings.llm_provider]
         self.models = _model_chain(settings, self.provider)
         self.prices = {m: price_for(settings, m) for m in self.models}
-        self.ledger = SpendLedger(Path(settings.llm_spend_file), settings.llm_budget_usd)
+        self.ledger = ledger or make_ledger(settings)
         self._clock = clock
         self._down_until: dict[str, float] = {}
         if client is None:

@@ -90,10 +90,13 @@ sequenceDiagram
 ## 4. Components
 
 ### 4.1 API service (FastAPI): Phase D
-- Endpoints: `POST /v1/ask`, `GET /v1/history`, `POST /v1/feedback`, `GET /healthz` (liveness), `GET /readyz` (database and LLM reachable).
-- Async (uvicorn workers), stateless, so it scales horizontally.
-- Pydantic request and response models. A request id goes on every log line and is returned in a response header.
-- Auth: API keys for the demo, or JWT (OIDC) for a real organisation. Per-key rate limit in Redis (for example 30 questions/min).
+As built (details in [API.md](API.md)):
+- Endpoints: `POST /v1/ask`, `POST /v1/feedback`, `GET /v1/queries/{id}`, `GET /healthz` (liveness), `GET /readyz` (reader DB, audit DB and Redis reachable).
+- Stateless apart from Redis, so it scales horizontally. Pydantic request and response models; the query id is returned in the `X-Query-Id` header and is on every log line.
+- Auth: API keys (SHA-256 hashes in the audit DB, ADR 14). JWT (OIDC) would replace them for a real organisation.
+- Per-key rate limit in Redis (default 20/min), per-user daily budget from the audit trail (ADR 15).
+- Answer cache in Redis with single-flight on misses (ADR 19) and eviction on thumbs-down (ADR 20).
+- Sync endpoints on uvicorn's thread pool (the engine uses blocking psycopg and HTTP clients). Moving to async would free threads that wait on the LLM or on a single-flight lock.
 
 ### 4.2 Context builder: Phase B
 The model sees only what it needs. Less irrelevant schema means fewer mistakes and fewer tokens.
@@ -200,6 +203,8 @@ flowchart LR
 - **Runtime:** a managed container platform (AWS ECS Fargate, Fly.io or Render) for the API, 2+ instances behind a load balancer.
 - **Databases:** managed Postgres (for example AWS RDS or Neon) with a read replica. Automated backups and point-in-time recovery.
 - **Config and secrets:** environment variables injected from the platform's secrets manager. `.env` is only for local development.
+- **Connections:** each instance keeps two small pools (`DB_POOL_MAX`, default 5). Size so that *instances × DB_POOL_MAX* stays under each role's connection limit (app role: 20). Add PgBouncer once instances × pool size approaches the limits.
+- **Shared state:** Redis (cache, single-flight locks, rate limits) and Postgres (audit trail, keys, spend ledger). Instances keep no state of their own, so any can serve any request.
 - **Migrations:** Alembic for the app database, run as a one-off job before each deploy.
 - **Rollback:** images are immutable and tagged by git SHA. Rollback means redeploying the previous tag.
 
@@ -216,6 +221,11 @@ flowchart LR
 | Query timeout | return "the question is too broad", suggest a narrower filter |
 | Replica down | `/readyz` fails, the load balancer drains the instance, alert |
 | Rate limit exceeded | 429 with `Retry-After` |
+| Many identical new questions at once | single-flight: one LLM call, the others wait for its cached answer (bounded wait, self-expiring lock) |
+| A wrong answer gets cached | a thumbs-down evicts it and blocks the same SQL from being cached again for one TTL |
+| Redis down | cache, single-flight and shared rate limits are skipped (logged); answers still work |
+| Connection pool exhausted | after `DB_POOL_TIMEOUT_SECONDS` (5 s), 503 + `Retry-After`; `/readyz` shows waiting requests |
+| Spend ledger unreachable | no LLM call is made (503); a failed write after a call is logged with its cost |
 
 ---
 
@@ -242,7 +252,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
 | **C2: evaluation at scale** ✅ | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
-| **D: serving** | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
+| **D: serving** (D1 API, keys, limits, cache and D2 Streamlit UI: done; D3 deploy: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
 ---
@@ -264,3 +274,12 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 11 | Instrument with OpenTelemetry, export to Langfuse | LLM-aware trace viewer today, no lock-in tomorrow (exporter swap) | the Langfuse SDK directly in the code |
 | 12 | Grafana alerts on the audit DB instead of a metrics pipeline (for now) | one source of truth, no extra services at CLI scale; dashboards and rules are code and tested in CI | Prometheus + exporters before there is a server to scrape |
 | 13 | Fail open on audit write errors, loudly | an audit DB outage shouldn't take answers down; failures are logged with the query id | fail closed (right for regulated data, one-line change) |
+| 14 | API keys stored as SHA-256 hashes, managed by the admin role, read-only to the service | 256-bit random keys need no slow hash; a leaked DB or compromised service can't mint, raise or un-revoke keys | OAuth/OIDC login (right for a product with users; overkill for a demo API) |
+| 15 | Per-user daily budget read from the audit trail | one source of truth for spend, already indexed by user and time; no second counter to drift | a separate Redis spend counter |
+| 16 | Rate limiter and cache fail open, budget check fails closed | an outage of a cost-saving or abuse-limiting store shouldn't stop answers, but nothing may spend money blind | fail closed everywhere (an outage of Redis takes the API down) |
+| 17 | Cache key includes prompt, glossary, model and data version | any change that could change an answer invalidates it, without manual cache flushes | time-based expiry only (serves stale answers after a prompt change) |
+| 18 | Streamlit UI is a client of the HTTP API | every control (keys, limits, budgets, cache, audit) applies to the UI for free; the UI holds no DB or LLM credentials | Streamlit calling the engine in-process (bypasses the API's controls) |
+| 19 | Single-flight on cache misses: a Redis lock with an owner token and expiry; waiters poll the cache | identical concurrent questions cost one LLM call, across instances; a crashed holder can't block anyone | a per-process lock (doesn't work across replicas), or no coalescing (pay N times during a spike) |
+| 20 | A thumbs-down evicts the cached answer, compared by SQL fingerprint, and blocks re-caching the same SQL | users stop a wrong answer spreading within seconds, not after the 24 h TTL; a stale vote can't remove a newer answer | wait for the TTL, or an admin-only flush |
+| 21 | Connection pools in the service; the engine borrows a connection only around SQL execution | no handshake per request, a fixed number of server connections, and LLM calls (seconds) don't occupy connections; fail fast with 503 when exhausted | a connection per request (slow, unbounded under load), or PgBouncer in front (one more service; worth it at many instances) |
+| 22 | Spend ledger as append-only rows in Postgres, total = SUM, check fails closed | one budget across instances and processes; no read-modify-write race; the service can't reset its own spend | the JSON file (per machine), a Redis counter (lost on restart without persistence), or reserving worst-case cost before each call (exact cap, more moving parts; overshoot is cents today) |

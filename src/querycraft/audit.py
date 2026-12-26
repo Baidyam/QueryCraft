@@ -27,6 +27,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from querycraft.config import ConfigError, Settings
+from querycraft.pools import Connector, as_connector
 from querycraft.redact import redact
 
 if TYPE_CHECKING:
@@ -69,16 +70,26 @@ def _jsonb(value: Any) -> Jsonb:
 
 
 class PostgresAuditRecorder:
-    def __init__(self, url: str, *, environment: str, result_rows: int, redact_pii: bool) -> None:
-        self.url = url
+    def __init__(
+        self,
+        target: str | Connector,
+        *,
+        environment: str,
+        result_rows: int,
+        redact_pii: bool,
+    ) -> None:
+        """`target`: the app-role URL (a connection per write) or a pool's connector."""
+        self.connect = as_connector(target)
         self.environment = environment
         self.result_rows = result_rows
         self.redact_pii = redact_pii
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> PostgresAuditRecorder:
+    def from_settings(
+        cls, settings: Settings, connector: Connector | None = None
+    ) -> PostgresAuditRecorder:
         return cls(
-            settings.require_app_url(),
+            connector or settings.require_app_url(),
             environment=settings.environment,
             result_rows=settings.audit_result_rows,
             redact_pii=settings.audit_redact_pii,
@@ -132,7 +143,7 @@ class PostgresAuditRecorder:
         }
         cols = ", ".join(query_row)
         params = ", ".join(f"%({k})s" for k in query_row)
-        with psycopg.connect(self.url, connect_timeout=5) as conn, conn.transaction():
+        with self.connect() as conn, conn.transaction():
             conn.execute(f"INSERT INTO audit.queries ({cols}) VALUES ({params})", query_row)
             with conn.cursor() as cur:
                 cur.executemany(
@@ -189,9 +200,11 @@ def recent_queries(
         ).fetchall()
 
 
-def get_query(url: str, query_id: str) -> dict[str, Any] | None:
+def get_query(target: str | Connector, query_id: str) -> dict[str, Any] | None:
     """Full record for one question. Accepts a unique id prefix (like git)."""
-    with psycopg.connect(url, row_factory=dict_row, connect_timeout=5) as conn:
+    # Row factory on the cursor, not the connection: a pooled connection is
+    # shared, and changing it there would leak into the next borrower.
+    with as_connector(target)() as c, c.cursor(row_factory=dict_row) as conn:
         rows = conn.execute(
             "SELECT * FROM audit.queries WHERE id::text LIKE %s ORDER BY created_at DESC LIMIT 2",
             (query_id.lower().strip() + "%",),
@@ -219,11 +232,13 @@ def get_query(url: str, query_id: str) -> dict[str, Any] | None:
         return q
 
 
-def add_feedback(url: str, query_id: str, *, user_id: str, rating: int, note: str | None) -> UUID:
-    q = get_query(url, query_id)
+def add_feedback(
+    target: str | Connector, query_id: str, *, user_id: str, rating: int, note: str | None
+) -> UUID:
+    q = get_query(target, query_id)
     if q is None:
         raise ConfigError(f"no question with id '{query_id}'")
-    with psycopg.connect(url, connect_timeout=5) as conn:
+    with as_connector(target)() as conn:
         conn.execute(
             "INSERT INTO audit.feedback (query_id, user_id, rating, note) VALUES (%s, %s, %s, %s)",
             (q["id"], user_id, rating, note),

@@ -1,0 +1,101 @@
+# HTTP API + Redis, layered on top of the main compose file:
+#   make api-up      (= docker compose -f docker-compose.yml -f serving/compose.yaml up -d --build --wait api)
+# Kept separate so the main stack (and CI) never needs the service's secrets.
+#
+# Least privilege: the API container gets only the read-only SQL role, the
+# append-only audit role and the LLM key. It never sees ADMIN_DATABASE_URL, so
+# it cannot create API keys, run migrations or delete audit rows.
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    container_name: querycraft-redis
+    # Cache + rate-limit counters only: no persistence needed; evict least
+    # recently used keys when full instead of failing writes.
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # http://localhost:8000/docs
+  api:
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: querycraft:local
+    container_name: querycraft-api
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      READER_DATABASE_URL: postgresql://text2sql_reader:${READER_PASSWORD:?Set READER_PASSWORD in .env}@db:5432/${POSTGRES_DB:-olist}
+      APP_DATABASE_URL: postgresql://querycraft_app:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}@db:5432/querycraft_audit
+      REDIS_URL: redis://redis:6379/0
+      LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
+      LLM_BUDGET_USD: ${LLM_BUDGET_USD:-5}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      # Spend ledger in billing.llm_spend: shared by every API instance, the
+      # CLI and eval runs (when they set LLM_SPEND_STORE=postgres too).
+      LLM_SPEND_STORE: postgres
+      DB_POOL_MAX: ${DB_POOL_MAX:-5}
+      TRACING_EXPORTER: ${TRACING_EXPORTER:-langfuse}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_PROJECT_ID: ${LANGFUSE_PROJECT_ID:-}
+      LOG_FORMAT: json
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    command: ["querycraft", "serve", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: unless-stopped
+
+  # Streamlit UI: http://localhost:8501
+  # Talks only to the API. With UI_API_KEY set (create one with
+  # `querycraft keys create --user streamlit-demo ...`), visitors use that
+  # shared, rate-limited key; without it, each visitor pastes their own.
+  ui:
+    build:
+      context: .
+      dockerfile: serving/ui.Dockerfile
+    image: querycraft-ui:local
+    container_name: querycraft-ui
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      QUERYCRAFT_API_URL: http://api:8000
+      QUERYCRAFT_API_KEY: ${UI_API_KEY:-}
+    ports:
+      - "127.0.0.1:${UI_PORT:-8501}:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: unless-stopped

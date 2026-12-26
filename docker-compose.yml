@@ -49,6 +49,21 @@ services:
       timeout: 5s
       retries: 30
 
+  # Throwaway Redis for integration tests (answer cache, locks, rate limits).
+  # Tests may flush it, so it is separate from the serving stack's redis.
+  redis-test:
+    image: redis:7.4-alpine
+    container_name: querycraft-redis-test
+    profiles: ["test"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
   # One-off data loader:  docker compose run --rm loader
   loader:
     build: .

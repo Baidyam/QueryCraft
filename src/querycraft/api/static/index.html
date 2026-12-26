@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QueryCraft: ask the Olist data</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">QC</span>
+      <div>
+        <h1>QueryCraft</h1>
+        <p class="tagline">Ask questions about 100k Brazilian e-commerce orders (Olist, 2016–2018) in plain English.</p>
+      </div>
+    </div>
+    <button id="key-toggle" class="ghost" type="button" aria-expanded="false" aria-controls="key-panel">API key</button>
+  </header>
+
+  <section id="key-panel" class="panel" hidden>
+    <form id="key-form" autocomplete="off">
+      <label for="key-input">API key</label>
+      <div class="row">
+        <input id="key-input" type="password" placeholder="qc_…" spellcheck="false" required>
+        <button type="submit">Save</button>
+        <button id="key-clear" class="ghost" type="button">Forget</button>
+      </div>
+      <p class="hint">Kept only in this browser tab (session storage) and sent as a Bearer token. Create one with <code>querycraft keys create</code>.</p>
+    </form>
+  </section>
+
+  <main>
+    <form id="ask-form" class="ask">
+      <label for="question" class="sr-only">Your question</label>
+      <textarea id="question" rows="2" maxlength="500" placeholder="e.g. Which 5 states have the most customers?" required></textarea>
+      <div class="ask-bar">
+        <span id="count" class="hint">0 / 500</span>
+        <button id="ask-btn" type="submit">Ask</button>
+      </div>
+    </form>
+
+    <div id="examples" class="examples" aria-label="Example questions"></div>
+
+    <section id="status" class="status" role="status" aria-live="polite" hidden></section>
+
+    <article id="result" class="result" hidden>
+      <div class="result-head">
+        <span id="badge" class="badge"></span>
+        <span id="meta" class="meta"></span>
+      </div>
+      <p id="answer" class="answer"></p>
+      <ul id="assumptions" class="assumptions"></ul>
+      <div id="table-wrap" class="table-wrap"></div>
+      <p id="truncated" class="hint" hidden>Showing the first rows only: the result was capped.</p>
+      <details id="sql-box">
+        <summary>SQL that produced this answer</summary>
+        <div class="sql-bar"><button id="copy-sql" class="ghost small" type="button">Copy</button></div>
+        <pre><code id="sql"></code></pre>
+      </details>
+      <div class="feedback">
+        <span class="hint">Was this right?</span>
+        <button class="ghost small" type="button" data-rating="1" aria-label="Yes, correct">👍</button>
+        <button class="ghost small" type="button" data-rating="-1" aria-label="No, wrong">👎</button>
+        <span id="feedback-msg" class="hint"></span>
+      </div>
+    </article>
+
+    <section class="history" aria-labelledby="history-title">
+      <h2 id="history-title">This session</h2>
+      <ol id="history"></ol>
+      <p id="history-empty" class="hint">Questions you ask appear here.</p>
+    </section>
+  </main>
+
+  <footer>
+    <span>Every question is logged for audit. Read-only: the system cannot change data.</span>
+    <a href="/docs">API docs</a>
+  </footer>
+</body>
+</html>
