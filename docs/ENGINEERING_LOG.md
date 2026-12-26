@@ -459,7 +459,7 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Goal:** run every service together on the Mac for the first time since metrics, retention and the release work, before recording a demo.
 - **Found:**
   - **Container logs had no limit.** Docker's default `json-file` driver keeps logs forever, so a long-running API fills the disk. All six long-running services now rotate at 3 × 10 MB.
-  - **Every `make` target failed without `uv`** (`make: uv: No such file or directory`). This Mac has the project's `.venv` but not `uv`. The Makefile now uses `uv run` when uv exists and the `.venv` otherwise.
+  - **Every `make` target failed without `uv`** (`make: uv: No such file or directory`). This Mac has the project's `.venv` but not `uv`. The Makefile now uses `uv run` when uv exists and the `.venv` otherwise. The first version did `export PATH := .venv/bin:$(PATH)`, which `make -n` showed as correct but failed when run (`make: ruff: No such file or directory`): macOS ships GNU make 3.81, which looks commands up on the original PATH. It now runs them through `env PATH=...`, and `make ci` passes (254 unit tests).
 - **Verified live:**
   - Migration 005 applied to the dev audit DB.
   - Containers built and healthy. `/healthz` reports the commit; `/readyz` reports ready, with both pools. `/v1/ask` without a key returns 401. The demo key authenticates (404 on an unknown query id, no LLM call).

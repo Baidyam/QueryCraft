@@ -2,8 +2,9 @@
 
 # `uv run` when uv is installed; otherwise the project's .venv (created by
 # `uv sync` or `python -m venv .venv && .venv/bin/pip install -e .[dev]`).
-RUN := $(shell command -v uv >/dev/null 2>&1 && echo "uv run")
-export PATH := $(CURDIR)/.venv/bin:$(PATH)
+# (`env PATH=...` rather than `export PATH`: macOS's make 3.81 looks commands
+# up on the original PATH.)
+RUN := $(shell command -v uv >/dev/null 2>&1 && echo "uv run" || echo 'env PATH="$(CURDIR)/.venv/bin:$$PATH"')
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
