@@ -206,6 +206,7 @@ Built: [`release.yml`](../.github/workflows/release.yml) and [`deploy.yml`](../.
 - **Runtime:** a managed container platform (AWS ECS Fargate, Fly.io or Render) for the API, 2+ instances behind a load balancer.
 - **Databases:** managed Postgres (for example AWS RDS or Neon) with a read replica. Automated backups and point-in-time recovery.
 - **Config and secrets:** environment variables injected from the platform's secrets manager. `.env` is only for local development.
+- **Scaling:** sized for an internal tool (peak ~5 questions/s even at very large company headcount); stages and triggers in [SCALING.md](SCALING.md).
 - **Connections:** each instance keeps two small pools (`DB_POOL_MAX`, default 5). Size so that *instances × DB_POOL_MAX* stays under each role's connection limit (app role: 20). Add PgBouncer once instances × pool size approaches the limits.
 - **Shared state:** Redis (cache, single-flight locks, rate limits) and Postgres (audit trail, keys, spend ledger). Instances keep no state of their own, so any can serve any request.
 - **Migrations:** numbered SQL files applied by `querycraft migrate` (admin role), run as the platform's release command before new containers start. Additive only, so old and new versions both run on the new schema.
