@@ -155,5 +155,5 @@ docker ps
 | Answer says the LLM failed | check `OPENROUTER_API_KEY` in `.env` (no space after `=`), then `make api-up` to restart with it |
 | Answer says budget exceeded | `querycraft spend` shows the total; the demo key has $0.25/day |
 | Grafana dashboard empty or shows too few questions | check the **Source** filter at the top left: `api` is the UI and API, `cli` the terminal, `eval` eval runs; pick **All** for everything. Then the time range, e.g. "Last 1 hour" |
-| Can't find a trace in Langfuse | Langfuse → your project → **Tracing**; or `querycraft show <id>` prints a direct link. Answers served from the cache have no trace: the model never ran |
+| Can't find a trace in Langfuse | Langfuse → your project → **Tracing** → filter *Name* = `ask` (traces from before 2026-12-26 also include health-check noise); or `querycraft show <id>` prints a direct link. Answers served from the cache have no trace: the model never ran |
 | A port is already in use | another copy is running: `docker ps`, stop it |

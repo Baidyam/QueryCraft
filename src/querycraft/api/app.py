@@ -465,6 +465,14 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         version=__version__,
         description="Ask questions about the Olist e-commerce data in plain language.",
         lifespan=lifespan,
+        # FastAPI's built-in OpenTelemetry switches itself on once a tracer is
+        # configured: a span for every request (the 10 s health check
+        # included) plus spans for dependencies, endpoint and serialization.
+        # In Langfuse that buried each question under ~5 noise spans. The
+        # trace is ours instead: one `ask` span per question as the root,
+        # with SQL and LLM children. HTTP-level numbers come from Prometheus.
+        # (No `logs` either: exception messages can carry question text.)
+        telemetry={"tracing": False, "metrics": False, "logs": False},
     )
 
     app.middleware("http")(metrics.track)

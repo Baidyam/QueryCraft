@@ -148,6 +148,18 @@ ask                     question in; status, answer, SQL out
   A tracing outage never slows down or breaks an answer.
 * With no Langfuse keys, traces stay local: trace ids are still generated and
   stored, so nothing else changes.
+* **One trace per question, nothing else.** FastAPI (0.168+) has built-in
+  OpenTelemetry that turns itself on once a tracer exists: a span per HTTP
+  request, the 10-second health check included, plus dependency, endpoint
+  and serialization spans. It's switched off (`telemetry=` in `create_app`),
+  so the `ask` span is the root of every trace. HTTP traffic and latency are
+  in Prometheus instead (§7). A unit test fails if any `fastapi.*` or
+  `GET/POST` span is exported again.
+* **Finding a question in Langfuse:** Tracing → filter *Name* = `ask`, or
+  search by user (the API key's user, e.g. `streamlit-demo`). Each trace
+  shows the question, the generated SQL, each model call with tokens and
+  cost, and the answer. `querycraft show <id>` prints the direct link.
+  Answers served from the cache have no trace: the model never ran.
 
 **Setup (Langfuse Cloud, free tier):** sign up at https://cloud.langfuse.com
 (EU) or https://us.cloud.langfuse.com (US; keys only work in their own region),
