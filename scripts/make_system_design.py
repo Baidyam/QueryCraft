@@ -26,7 +26,16 @@ def add(s: str) -> None:
     out.append(s)
 
 
-def text(x, y, s, size=14.5, fill=BODY, weight=400, anchor="start", italic=False):
+def text(
+    x: float,
+    y: float,
+    s: str,
+    size: float = 14.5,
+    fill: str = BODY,
+    weight: int = 400,
+    anchor: str = "start",
+    italic: bool = False,
+) -> None:
     style = ' font-style="italic"' if italic else ""
     add(
         f'<text x="{x}" y="{y}" font-size="{size}" fill="{fill}" font-weight="{weight}"'
@@ -34,12 +43,14 @@ def text(x, y, s, size=14.5, fill=BODY, weight=400, anchor="start", italic=False
     )
 
 
-def badge(x, y, label, fill="#3b82f6", r=15, size=14):
+def badge(
+    x: float, y: float, label: str, fill: str = "#3b82f6", r: float = 15, size: float = 14
+) -> None:
     add(f'<circle cx="{x}" cy="{y}" r="{r}" fill="{fill}"/>')
     text(x, y + size * 0.36, label, size=size, fill="#0a1020", weight=700, anchor="middle")
 
 
-def panel(y, h, letter, title):
+def panel(y: float, h: float, letter: str, title: str) -> None:
     add(
         f'<rect x="20" y="{y}" width="{W - 40}" height="{h}" rx="14" fill="{PANEL}"'
         f' stroke="{PANEL_STROKE}" stroke-width="1.5"/>'
@@ -66,14 +77,25 @@ ICONS = {
 }
 
 
-def icon(name, x, y, color="#93c5fd"):
+def icon(name: str, x: float, y: float, color: str = "#93c5fd") -> None:
     add(
         f'<g transform="translate({x},{y})" fill="{color}" stroke="{color}"'
         f' stroke-linecap="round" stroke-linejoin="round">{ICONS[name]}</g>'
     )
 
 
-def box(x, y, w, h, title, lines, ico=None, num=None, title_size=19, stroke=BOX_STROKE):
+def box(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    title: str,
+    lines: list[str],
+    ico: str | None = None,
+    num: str | None = None,
+    title_size: float = 19,
+    stroke: str = BOX_STROKE,
+) -> None:
     add(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{BOX}"'
         f' stroke="{stroke}" stroke-width="1.5"/>'
@@ -89,7 +111,7 @@ def box(x, y, w, h, title, lines, ico=None, num=None, title_size=19, stroke=BOX_
         text(x + 18, y + 72 + i * 22, line)
 
 
-def store(x, y, w, h, title, sub=None):
+def store(x: float, y: float, w: float, h: float, title: str, sub: str | None = None) -> None:
     add(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{BOX}"'
         f' stroke="{BOX_STROKE}" stroke-width="1.5"/>'
@@ -102,7 +124,13 @@ def store(x, y, w, h, title, sub=None):
         text(x + 56, y + h / 2 + 6, title, size=17, fill=TITLE, weight=700)
 
 
-def arrow(points, color=CYAN, dashed=False, both=False, width=3):
+def arrow(
+    points: list[tuple[float, float]],
+    color: str = CYAN,
+    dashed: bool = False,
+    both: bool = False,
+    width: float = 3,
+) -> None:
     d = "M" + " L".join(f"{px},{py}" for px, py in points)
     marker = {CYAN: "c", AMBER: "a", PURPLE: "p"}[color]
     dash = ' stroke-dasharray="8 6"' if dashed else ""
@@ -113,7 +141,15 @@ def arrow(points, color=CYAN, dashed=False, both=False, width=3):
     )
 
 
-def label(x, y, s, color=TITLE, size=14.5, anchor="middle", weight=600):
+def label(
+    x: float,
+    y: float,
+    s: str,
+    color: str = TITLE,
+    size: float = 14.5,
+    anchor: str = "middle",
+    weight: int = 600,
+) -> None:
     text(x, y, s, size=size, fill=color, weight=weight, anchor=anchor)
 
 
