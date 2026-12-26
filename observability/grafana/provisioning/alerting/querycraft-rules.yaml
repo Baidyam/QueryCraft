@@ -141,7 +141,7 @@ groups:
               editorMode: code
               format: table
               rawQuery: true
-              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM audit.queries"
+              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM billing.llm_spend"
           - refId: C
             datasourceUid: __expr__
             model:
@@ -154,10 +154,73 @@ groups:
         execErrState: Error
         for: 0s
         annotations:
-          summary: "Recorded all-time LLM spend is above 4 USD of the 5 USD budget."
+          summary: "All-time LLM spend in the shared ledger (billing.llm_spend) is above 4 USD of the 5 USD budget."
           runbook: "Decide whether to raise LLM_BUDGET_USD; at 5 USD the client refuses new calls."
         labels:
           severity: critical
+          service: querycraft
+      - uid: qc-retention-overdue
+        title: "Audit rows past retention"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              # Age in days of the oldest question. Retention is 90 days
+              # (AUDIT_RETENTION_DAYS) and the job runs daily: 92 allows for a
+              # missed run. Change both together.
+              rawSql: "SELECT coalesce(extract(epoch FROM now() - min(created_at)) / 86400, 0) AS value FROM audit.queries"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [92]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: "Questions older than the 90-day retention window are still stored: the retention job is not running or not keeping up."
+          runbook: "Check audit.maintenance_runs for the last run and its error; run `querycraft audit-prune --dry-run`, then without --dry-run (admin role). See docs/OBSERVABILITY.md, Privacy and retention."
+        labels:
+          severity: critical
+          service: querycraft
+      - uid: qc-retention-failed
+        title: "Audit retention job failed"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 900, to: 0}
+            datasourceUid: querycraft-audit
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: "SELECT CASE WHEN ok THEN 0 ELSE 1 END AS value FROM audit.maintenance_runs WHERE job = 'audit-retention' AND NOT dry_run ORDER BY finished_at DESC LIMIT 1"
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: "The latest audit retention run failed; old questions may not be deleted."
+          runbook: "Read the error column of the newest audit.maintenance_runs row, fix it, rerun `querycraft audit-prune`."
+        labels:
+          severity: warning
           service: querycraft
       - uid: qc-eval-regression
         title: "Eval accuracy below 90%"

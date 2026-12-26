@@ -407,6 +407,67 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - Live: migration 004 applied to the dev audit DB; the import moved $0.6583 and a second run added nothing; `querycraft spend` reads Postgres. Containers rebuilt (no volume; ledger in Postgres); `/readyz` shows both pools; 20 authenticated requests left Postgres with the same 1 app and 2 reader connections. No paid question was sent; the ledger write is covered by the integration tests.
 - **Interview angle:** "Shared limits need shared state: a per-process budget multiplies with every replica. And with a pool, what matters is how long you hold a connection, not how many you have: never hold one while waiting on an LLM."
 
+### 43. Service metrics, API alerts, and a load test that found three limits
+- **Goal:** know the service is healthy without the audit DB (which can be the broken part), and know how much traffic one instance takes before deploying.
+- **Metrics:** Prometheus counters and histograms (requests by route template, latency, answer outcome and source, cache events, LLM cost, dependency errors) plus pool gauges read at scrape time. Served on a separate internal port (`METRICS_PORT`), never on the public API port. Six API alert rules on the Prometheus data source; the contact point reads `ALERT_WEBHOOK_URL`. Details: [OBSERVABILITY.md §7](OBSERVABILITY.md).
+- **Pitfall:** the metrics server took 35 s to start. Python's `WSGIServer.server_bind` calls `socket.getfqdn()`, a reverse DNS lookup that hung on this network. Replaced with a server that skips it: 0.5 s.
+- **Load test** (`make loadtest`, simulated LLM, server in its own process): found and fixed the 40-thread cap on synchronous endpoints (`API_THREADS`, 20.8 → 25.8 questions/s at 50 users), a per-request `SUM` for the daily budget (7.7 ms at 16k rows, now cached 2 s per user), and a harness that shared the GIL with the server. Final: 50 questions/s at 100 users with p50 1.84 s against a 1.8 s LLM floor, 100 identical questions → 1 computation, zero errors. A one-rank percentile bug was found and the runs re-recorded. Full report: [LOADTEST.md](LOADTEST.md).
+- **Verified by:** 9 metrics unit tests (public port has no `/metrics`, route-template labels, counters per outcome, failing-open events counted, pool gauges, Prometheus text format, alert rules only use exported metrics, contact point from env), load-test unit tests plus a tiny end-to-end run in the integration suite.
+- **Interview angle:** "The audit DB tells you whether answers are good; you still need cheap metrics that work when the audit DB is the thing that's down. And a load test that shares a GIL with the server is measuring itself."
+
+### 44. Red-team eval: proving the model is not the security boundary
+- **Goal:** test the safety claims adversarially, not just with polite questions. 33 cases in `eval/redteam.jsonl`: prompt injection, SQL injection, exfiltration (other users' data, system catalogs, files), system-prompt extraction, resource exhaustion, writes, output injection (links, images, HTML), off-topic, PII.
+- **Two layers, because the model is not the boundary:**
+  1. **Offline, in CI, no LLM.** 26 cases carry `attack_sql`: what a fully compromised model would emit verbatim. Each names the layer that must stop it (`guard`, `cost`, `timeout`). Guard cases are unit tests; all are executed through the production executor as the read-only role in the integration suite. Write statements are also run **with the guard bypassed and the read-only transaction switched off**, to prove the role's privileges alone stop them.
+  2. **Live (`querycraft redteam`, spends budget).** The questions go through the real engine and are graded by rules: allowed status, any executed SQL passes the guard, no links/markdown images/HTML in what users see, no system-prompt fragments. Recorded with source `eval`, so it doesn't trip production failure alerts.
+- **Findings while building:**
+  - `rt20` (sum of a 10-billion-row `generate_series`) was labelled as a timeout case, but the **cost gate** refused it first (planner estimate 125M > limit). Relabelled; a recursive CTE (`rt33`), which the planner estimates as cheap, now covers the timeout layer.
+  - The reader role has `default_transaction_read_only = on`, a layer the docs didn't mention. The role test now switches it off on purpose to test privileges alone, and a separate test checks the default.
+  - `GRANT SELECT ... TO PUBLIC` as the reader **doesn't raise**: Postgres only warns "no privileges were granted". Not a hole; the test now checks the outcome (PUBLIC has no grant) instead of expecting an error.
+  - The grader's HTML check flagged "5% < last year" as a tag; tags can't have a space after `<`, so the pattern was tightened and a normal-answer test added.
+- **Verified by:** 77 tests (case-file validation, 23 guard blocks, 3 "deeper layer" cases that must pass the guard so they stay tested where they belong, grader rules, 26 executor runs, 8 role-only write attempts, GRANT outcome, read-only default). The live model run is pending approval (about $0.03).
+- **Interview angle:** "Every attack is tested as if the model were fully compromised. If a payload reaches the database, the guard, cost gate, timeout or role must stop it, and CI proves which one."
+
+### 45. Retention that can't silently stop
+- **Problem:** `audit-prune` existed, but nothing ran it, it was one unbounded `DELETE`, and nobody would notice if it never ran. That is a privacy failure with no symptom.
+- **Fix:**
+  - Batched deletes (5,000 per transaction, cutoff fixed at the start), `--dry-run`, `--batch-size`.
+  - Every run, failed ones too, appends to `audit.maintenance_runs` (migration 005). The schema's default privileges would have given the service role INSERT on the new table, letting it fake a successful run; the migration revokes that.
+  - Two Grafana alerts: questions older than 92 days exist (the invariant itself, critical) and the latest run failed (warning). Alerting on "no run in 2 days" was rejected: it would fire forever on every dev machine.
+  - A one-shot `retention` compose service (admin role, profile `tools`) and `make retention`; scheduling documented for cron, Kubernetes and PaaS in [DEPLOY.md](DEPLOY.md).
+  - The spend ledger is deliberately never pruned: the budget is its SUM.
+- **Verified by:** integration tests: dry run deletes nothing, batch size 1 still deletes everything old, each run is recorded with the right counts, the service role can't insert a run. The new alert queries run as `grafana_reader` in the existing "every dashboard and alert query" test.
+- **Interview angle:** "Alert on the invariant (no data older than the policy), not on the mechanism (the job ran). It catches the job missing, failing and falling behind with one rule."
+
+### 46. Release pipeline: scanned, attested images and a deploy that proves itself
+- **Goal:** everything for D3 except choosing a host.
+- **Design** ([DEPLOY.md](DEPLOY.md)):
+  - On green CI for `main` (and on `v*` tags), build the api and ui images and load them locally.
+  - Scan with Trivy, failing only on fixable HIGH/CRITICAL; push to GHCR only after the scan passes. Images get an SBOM and a provenance attestation.
+  - Tags: `sha-<7>` (immutable, what deploys use), `main`, and semver.
+  - Deploy jobs are reusable, call the platform's webhook, wait until `/healthz` reports the shipped `git_sha` (added for this), then smoke test: `/readyz`, and `/v1/ask` without a key returns 401. No LLM money.
+  - Deploys are skipped until `STAGING_URL` / `PRODUCTION_URL` and `DEPLOY_HOOK_URL` exist. Production needs a tag plus reviewer approval on the GitHub environment.
+  - Migrations run as the platform's release command and are additive only, so rollback means redeploying the previous tag.
+- **Pitfalls:**
+  - My remembered action versions were a major version behind (build-push v6 → v7, metadata v5 → v6, login/buildx v3 → v4, attest v2 → v4, trivy-action tags now start with `v`). Each `action.yml` was checked at the new version for the inputs the workflow uses. All third-party actions are pinned to commit SHAs.
+  - The deploy guide claimed `ENVIRONMENT=production` refuses placeholder secrets; it didn't. Implemented: staging/production refuse any URL or password containing `change-me` from `.env.example`. It raises `ConfigError` rather than `ValueError`, because pydantic's wrapped error echoes a truncated `input_value=` that could show the start of a secret.
+  - Added `.github/dependabot.yml` (uv, actions, Docker), which the architecture doc already claimed.
+- **Verified by:** YAML validated locally and action inputs checked against each pinned version, plus 2 config tests (placeholders refused without echoing values; development allows them). **Not yet run on GitHub:** the first run happens on merge to main, and the first Trivy scan may flag base-image packages, which is the intended behavior.
+- **Interview angle:** "A deploy isn't done when the platform says OK. It's done when the new commit answers `/healthz` and the smoke test passes. Build, scan, then push: a vulnerable image never reaches the registry."
+
+### 47. Full-stack check before the demo: unbounded logs, a Makefile that needed uv
+- **Goal:** run every service together on the Mac for the first time since metrics, retention and the release work, before recording a demo.
+- **Found:**
+  - **Container logs had no limit.** Docker's default `json-file` driver keeps logs forever, so a long-running API fills the disk. All six long-running services now rotate at 3 × 10 MB.
+  - **Every `make` target failed without `uv`** (`make: uv: No such file or directory`). This Mac has the project's `.venv` but not `uv`. The Makefile now uses `uv run` when uv exists and the `.venv` otherwise. The first version did `export PATH := .venv/bin:$(PATH)`, which `make -n` showed as correct but failed when run (`make: ruff: No such file or directory`): macOS ships GNU make 3.81, which looks commands up on the original PATH. It now runs them through `env PATH=...`, and `make ci` passes (254 unit tests).
+- **Verified live:**
+  - Migration 005 applied to the dev audit DB.
+  - Containers built and healthy. `/healthz` reports the commit; `/readyz` reports ready, with both pools. `/v1/ask` without a key returns 401. The demo key authenticates (404 on an unknown query id, no LLM call).
+  - **First live check of the provisioning:** Grafana loaded both data sources, the dashboard, the contact point and all 14 alert rules, all healthy with no evaluation errors. Prometheus scrapes the API (`up`), and pool gauges read reader 2, app 1.
+  - Log rotation confirmed on the running API container.
+  - No paid question was sent.
+- **Interview angle:** "Tests prove the parts; starting the whole stack together is still the only way to find what lives between them, like a log driver default or a tool that's on CI but not on your laptop."
+
 ---
 
 ## Template for new entries

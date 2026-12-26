@@ -78,7 +78,7 @@ assumptions the model made, thumbs up/down, and this session's questions.
 | POST | `/v1/ask` | key | `{"question", "session_id"?, "explain"?}` → answer, SQL, rows, query id. Header `X-Query-Id`. |
 | POST | `/v1/feedback` | key | `{"query_id", "rating": 1 or -1, "note"?}` on one of **your own** questions → 201 `{"status": "recorded", "cache_evicted": bool}` (a thumbs-down removes the answer from the cache, see [Answer cache](#answer-cache)) |
 | GET | `/v1/queries/{id}` | key | one of **your own** past questions from the audit trail (others' are 404, not 403: no id probing) |
-| GET | `/healthz` | none | the process is up (for liveness probes) |
+| GET | `/healthz` | none | the process is up (for liveness probes); reports `version` and the `git_sha` it was built from, which the deploy pipeline waits for |
 | GET | `/readyz` | none | reader DB, audit DB and Redis reachable, else 503 (for readiness probes) |
 | GET | `/` | none | the web UI (it asks for a key) |
 | GET | `/docs` | none | OpenAPI UI |

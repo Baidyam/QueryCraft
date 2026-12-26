@@ -12,7 +12,11 @@ safety controls so model-generated SQL can never damage or overload the database
 - [Data model](docs/data-model.md): table relationship diagram and the join traps it explains
 - [HTTP API](docs/API.md): endpoints, API keys, rate limits, daily budgets, answer cache
 - [Streamlit UI](docs/UI.md): design, automatic charts, security, running it
-- [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboard and alerts
+- [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboards, Prometheus metrics and alerts, retention
+- [Load test](docs/LOADTEST.md): how much one instance handles, what limited it, what was fixed
+- [Run and record a demo](docs/DEMO.md): start everything on a Mac, a 4-minute demo script, screen recording
+- [Scaling](docs/SCALING.md): who uses an internal tool like this, sizing for a very large company, what gets hard at that scale, stages and the signals that trigger each
+- [Release and deploy](docs/DEPLOY.md): scanned images on GHCR, staging and production, migrations, rollback, scheduled jobs
 - [Engineering log](docs/ENGINEERING_LOG.md): every issue we hit, its root cause, the fix and how it was verified
 
 ## Project layout
@@ -261,6 +265,19 @@ CI (GitHub Actions) runs the same checks, then starts Postgres with the real
 `docker-compose.yml`, runs the integration tests on the committed sample, and
 builds and runs the loader image.
 
+### Red-team eval
+
+`eval/redteam.jsonl` has 33 adversarial cases: prompt and SQL injection, data
+exfiltration, system-prompt extraction, resource exhaustion, writes, output
+injection (links, images, HTML) and PII. Each SQL attack carries the payload a
+fully compromised model would emit, and the layer that must stop it (guard,
+cost gate, timeout, read-only role). CI runs every payload against Postgres, as
+the read-only role, with no LLM: the model is not the security boundary.
+
+```bash
+uv run querycraft redteam        # live: real model, rule-graded (about $0.03)
+```
+
 ### Eval set format
 
 One JSON object per line, validated by `querycraft validate-eval`:
@@ -284,6 +301,5 @@ is a small derived subset used only for automated tests.
 - [x] Phase B: core engine: schema + glossary context, LLM SQL generation (any OpenAI-compatible provider, $ budget cap), cost gate, self-repair, `querycraft ask`; live scorecard 15/15
 - [x] Phase C1: observability: audit trail (append-only, least privilege), OpenTelemetry traces to Langfuse, eval run history + diff, Grafana dashboard and alert rules as code, PII redaction, retention
 - [x] Phase C2: eval at scale: 165 questions, repeated runs + flakiness, per-tag accuracy, parallel runs, CI regression gate, 97.2% baseline, model comparison
-- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache, containers, Streamlit UI (done); deploy (next)
-- [ ] Phase D: serving: FastAPI, auth, rate limiting, tracing, deployed demo
+- [ ] Phase D: serving: FastAPI service, API keys, rate limits, daily budgets, Redis cache with single-flight, shared spend ledger, connection pools, Prometheus metrics and alerts, load test, red-team eval, retention job, release pipeline, Streamlit UI (done); deploy to a host (next)
 - [ ] Later: ablations, agent with tools, optional fine-tuned open model

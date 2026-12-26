@@ -1,0 +1,180 @@
+name: Release
+
+# Builds the API and UI images and pushes them to GitHub Container Registry,
+# scans them, then deploys when a hosting target is configured.
+#
+#   main, after CI passes  -> images tagged sha-<short>, main  -> staging
+#   tag v1.2.3             -> images tagged 1.2.3, 1.2, sha-<short> -> production
+#   manual run             -> rebuild a ref, optionally deploy it
+#
+# Deploy jobs are skipped until the repository variables are set
+# (Settings -> Secrets and variables -> Actions -> Variables):
+#   STAGING_URL, PRODUCTION_URL           public base URLs, for smoke tests
+# and secrets in the matching GitHub environment (Settings -> Environments):
+#   DEPLOY_HOOK_URL                       the platform's deploy webhook
+# Put required reviewers on the `production` environment so a release needs
+# a human approval. See docs/DEPLOY.md.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (branch, tag or SHA)"
+        required: true
+        default: main
+      deploy_to:
+        description: "Deploy after building"
+        type: choice
+        options: [none, staging, production]
+        default: none
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false  # never cancel a release halfway through a deploy
+
+jobs:
+  images:
+    name: Build, scan, push (${{ matrix.image }})
+    # On workflow_run, only when CI succeeded on a push to main (not a PR).
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write       # push to ghcr.io
+      id-token: write       # build provenance attestation
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: api
+            dockerfile: Dockerfile
+          - image: ui
+            dockerfile: serving/ui.Dockerfile
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Resolve the commit to build
+        id: ref
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          if [ -n "$RUN_SHA" ]; then echo "ref=$RUN_SHA" >> "$GITHUB_OUTPUT";
+          elif [ -n "$INPUT_REF" ]; then echo "ref=$INPUT_REF" >> "$GITHUB_OUTPUT";
+          else echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"; fi
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+
+      - name: Commit SHA
+        id: sha
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ghcr.io/${{ steps.ref.outputs.owner }}/querycraft-${{ matrix.image }}
+          tags: |
+            type=raw,value=sha-${{ steps.sha.outputs.short }}
+            type=raw,value=main,enable=${{ github.event_name == 'workflow_run' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      # Build once, load locally, scan, and only then push: a critical,
+      # fixable vulnerability never reaches the registry.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          build-args: GIT_SHA=${{ steps.sha.outputs.sha }}
+          load: true
+          tags: querycraft-${{ matrix.image }}:scan
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Scan for vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: querycraft-${{ matrix.image }}:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true      # only fail on what an upgrade can fix
+          exit-code: "1"
+          format: table
+
+      - name: Push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          build-args: GIT_SHA=${{ steps.sha.outputs.sha }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ steps.ref.outputs.owner }}/querycraft-${{ matrix.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: images
+    if: >-
+      vars.STAGING_URL != '' &&
+      (github.event_name == 'workflow_run' ||
+       (github.event_name == 'workflow_dispatch' && inputs.deploy_to == 'staging'))
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      url: ${{ vars.STAGING_URL }}
+      sha: ${{ needs.images.outputs.sha }}
+    secrets: inherit
+
+  deploy-production:
+    name: Deploy to production
+    needs: images
+    if: >-
+      vars.PRODUCTION_URL != '' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.deploy_to == 'production'))
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      url: ${{ vars.PRODUCTION_URL }}
+      sha: ${{ needs.images.outputs.sha }}
+    secrets: inherit

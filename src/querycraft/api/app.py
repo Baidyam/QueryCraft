@@ -40,6 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from querycraft import __version__
+from querycraft.api import metrics
 from querycraft.api.cache import (
     CACHEABLE,
     AnswerCache,
@@ -57,6 +58,7 @@ from querycraft.audit import RequestContext
 from querycraft.config import Settings
 from querycraft.pipeline import AskResult, QueryEngine
 from querycraft.pools import Connector, Pools
+from querycraft.runinfo import git_sha
 
 log = logging.getLogger(__name__)
 
@@ -205,7 +207,11 @@ class Services:
         return cls(
             settings=settings,
             engine=engine,
-            keys=KeyStore(pools.app.connection, cache_seconds=settings.api_key_cache_seconds),
+            keys=KeyStore(
+                pools.app.connection,
+                cache_seconds=settings.api_key_cache_seconds,
+                spend_cache_seconds=settings.api_spend_cache_seconds,
+            ),
             queries=AuditQueries(pools.app.connection),
             limiter=limiter,
             cache=cache if settings.api_cache_ttl_seconds > 0 else None,
@@ -295,6 +301,7 @@ def _cache_op(what: str, fn: Callable[[], Any]) -> Any:
         return fn()
     except Exception as e:
         log.error(f"cache {what} failed", extra={"error": f"{type(e).__name__}: {e}"})
+        metrics.DEPENDENCY_ERRORS.labels("redis").inc()
         return _FAILED
 
 
@@ -316,6 +323,7 @@ def authenticate(
         key = _services(request).keys.lookup(creds.credentials)
     except Exception as e:
         log.error("key lookup failed", extra={"error": f"{type(e).__name__}: {e}"})
+        metrics.DEPENDENCY_ERRORS.labels("audit_db").inc()
         raise HTTPException(503, "authentication backend unavailable") from e
     if key is None:
         raise HTTPException(
@@ -332,6 +340,7 @@ def _enforce_limits(svc: Services, key: ApiKey) -> None:
         allowed, reset = svc.limiter.hit(key.id, key.rate_per_minute)
     except Exception as e:  # fail open: the daily budget still caps spend
         log.error("rate limiter unavailable", extra={"error": f"{type(e).__name__}: {e}"})
+        metrics.DEPENDENCY_ERRORS.labels("redis").inc()
         allowed, reset = True, 0
     if not allowed:
         raise HTTPException(
@@ -343,6 +352,7 @@ def _enforce_limits(svc: Services, key: ApiKey) -> None:
         spent = svc.keys.spent_today(key.user_id)
     except Exception as e:  # fail closed: without the spend figure, don't spend
         log.error("spend lookup failed", extra={"error": f"{type(e).__name__}: {e}"})
+        metrics.DEPENDENCY_ERRORS.labels("audit_db").inc()
         raise HTTPException(503, "budget check unavailable") from e
     if spent >= key.daily_budget_usd:
         raise HTTPException(
@@ -360,6 +370,10 @@ def _answer(
 ) -> AskResponse:
     """Run the engine (LLM + database) and map provider failures to status codes."""
     result = svc.engine.ask(question, explain=explain, ctx=ctx)
+    metrics.ASK_OUTCOMES.labels(result.status, "llm").inc()
+    metrics.LLM_COST.inc(max(result.usage.cost_usd, 0.0))
+    if result.error_kind == "db":
+        metrics.DEPENDENCY_ERRORS.labels("reader_db").inc()
     response.headers["X-Query-Id"] = str(result.query_id)
     log.info(
         "api ask",
@@ -392,8 +406,10 @@ def _store(cache: AnswerCache, ttl: int, ck: str, out: AskResponse) -> None:
     if isinstance(rejected, dict) and rejected.get("fp") == fp:
         # Users thumbs-downed exactly this SQL: answer, but don't cache it again.
         log.info("not caching a rejected answer", extra={"query_id": out.query_id})
+        metrics.CACHE_EVENTS.labels("rejected_not_stored").inc()
         return
-    _cache_op("write", lambda: cache.set(ck, payload, ttl))
+    if _cache_op("write", lambda: cache.set(ck, payload, ttl)) is not _FAILED:
+        metrics.CACHE_EVENTS.labels("stored").inc()
     _remember_served(cache, ttl, uuid.UUID(out.query_id), ck, payload)
 
 
@@ -411,7 +427,10 @@ def _evict(cache: AnswerCache, ttl: int, query_id: str) -> bool:
     current = _cache_op("read", lambda: cache.get(ck))
     if not isinstance(current, dict) or answer_fingerprint(current) != fp:
         return False
-    return _cache_op("delete", lambda: cache.delete(ck)) is not _FAILED
+    evicted = _cache_op("delete", lambda: cache.delete(ck)) is not _FAILED
+    if evicted:
+        metrics.CACHE_EVENTS.labels("evicted").inc()
+    return evicted
 
 
 # ---------------------------------------------------------------------- app
@@ -426,9 +445,20 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
             app.state.services = services
         else:
             app.state.services = Services.from_settings(settings or Settings())
+        svc: Services = app.state.services
+        import anyio.to_thread
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = svc.settings.api_threads
+        metrics.POOLS.pools = svc.pools
+        stop_metrics = (
+            metrics.serve(svc.settings.metrics_port) if svc.settings.metrics_port else None
+        )
         yield
-        if app.state.services.pools is not None:
-            app.state.services.pools.close()  # graceful shutdown: return connections
+        if stop_metrics is not None:
+            stop_metrics()
+        metrics.POOLS.pools = None
+        if svc.pools is not None:
+            svc.pools.close()  # graceful shutdown: return connections
 
     app = FastAPI(
         title="QueryCraft",
@@ -436,6 +466,8 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         description="Ask questions about the Olist e-commerce data in plain language.",
         lifespan=lifespan,
     )
+
+    app.middleware("http")(metrics.track)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Any:
@@ -454,9 +486,11 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     def ui() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    build_sha = git_sha()  # the deploy pipeline waits until this matches what it shipped
+
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
+        return {"status": "ok", "version": __version__, "git_sha": build_sha}
 
     @app.get("/readyz")
     def readyz(request: Request) -> JSONResponse:
@@ -508,6 +542,9 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
             if waited_ms is not None:  # answered by another request's LLM call
                 result.timings_ms["singleflight_wait"] = round(waited_ms, 1)
             svc.engine.record_external(result, ctx, cache_hit=True)
+            source = "cache" if waited_ms is None else "coalesced"
+            metrics.ASK_OUTCOMES.labels(result.status, source).inc()
+            metrics.CACHE_EVENTS.labels("hit" if waited_ms is None else "coalesced").inc()
             _remember_served(cache, settings.api_cache_ttl_seconds, result.query_id, ck, hit)
             response.headers["X-Query-Id"] = str(result.query_id)
             log.info(
@@ -524,6 +561,7 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         hit = _cache_op("read", lambda: cache.get(ck))
         if hit not in (None, _FAILED):
             return serve_hit(hit)
+        metrics.CACHE_EVENTS.labels("miss").inc()
 
         # Single-flight: one request per question computes; identical ones wait.
         token: str | None = None
@@ -542,6 +580,7 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
                     break
                 if time.monotonic() - started >= wait:
                     log.warning("single-flight wait timed out", extra={"user": key.user_id})
+                    metrics.CACHE_EVENTS.labels("wait_timeout").inc()
                     break
                 time.sleep(POLL_SECONDS)
                 waiting = _cache_op("read", lambda: cache.get(ck))

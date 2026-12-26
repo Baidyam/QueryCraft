@@ -105,10 +105,25 @@ def revoke_key(settings: Settings, prefix: str, reason: str | None = None) -> No
 class KeyStore:
     """Validate keys and read per-user spend, with the read-only app role."""
 
-    def __init__(self, target: str | Connector, *, cache_seconds: float = 60.0) -> None:
-        """`target`: the app-role URL or a pool's connector."""
+    def __init__(
+        self,
+        target: str | Connector,
+        *,
+        cache_seconds: float = 60.0,
+        spend_cache_seconds: float = 0.0,
+    ) -> None:
+        """`target`: the app-role URL or a pool's connector.
+
+        `spend_cache_seconds`: reuse a user's spent-today figure for this long.
+        The sum covers every question the user asked today, so without it each
+        request costs more than the last (the load test measured 7.7 ms per
+        check at 16k questions). The budget check can then lag by that many
+        seconds of one user's spend, which the rate limit bounds.
+        """
         self.connect = as_connector(target)
         self.cache_seconds = cache_seconds
+        self.spend_cache_seconds = spend_cache_seconds
+        self._spend: dict[str, tuple[float, float]] = {}
         self._cache: dict[str, tuple[float, ApiKey | None]] = {}
         self._lock = threading.Lock()
 
@@ -153,6 +168,19 @@ class KeyStore:
 
     def spent_today(self, user_id: str) -> float:
         """LLM spend recorded for this user since midnight UTC (from the audit trail)."""
+        now = time.monotonic()
+        with self._lock:
+            hit = self._spend.get(user_id)
+        if hit is not None and now - hit[0] < self.spend_cache_seconds:
+            return hit[1]
+        spent = self._sum_today(user_id)
+        with self._lock:
+            if len(self._spend) > 10_000:
+                self._spend.clear()
+            self._spend[user_id] = (now, spent)
+        return spent
+
+    def _sum_today(self, user_id: str) -> float:
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0) FROM audit.queries"

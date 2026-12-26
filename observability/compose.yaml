@@ -1,6 +1,7 @@
 # Observability stack, layered on top of the main compose file:
 #   make observability-up
-#   (= docker compose -f docker-compose.yml -f observability/compose.yaml up -d --wait grafana)
+#   (= docker compose -f docker-compose.yml -f serving/compose.yaml -f observability/compose.yaml
+#      up -d --wait grafana prometheus)
 # Kept separate so the main stack (and CI) never needs Grafana's secrets.
 # Paths below are relative to the project directory (where docker-compose.yml is).
 
@@ -24,6 +25,9 @@ services:
       GF_PLUGINS_PREINSTALL_DISABLED: "true"   # only the bundled Postgres plugin is used
       # Read by provisioning/datasources/querycraft.yaml
       GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Set GRAFANA_DB_PASSWORD in .env}
+      # Read by provisioning/alerting/contact-points.yaml. Unset = a dead local
+      # address: alerts still fire in Grafana, deliveries fail and are logged.
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://127.0.0.1:9/alerts-not-configured}
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     volumes:
@@ -36,6 +40,37 @@ services:
       timeout: 5s
       retries: 30
     restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  # Live service metrics: scrapes the API's internal metrics port (api:9100).
+  # http://localhost:9090 (bound to localhost; Grafana reads it as a data source)
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: querycraft-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d   # metrics are short-lived; the audit DB keeps history
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    # Bounded logs: at most 3 x 10 MB per container, then the oldest is
+    # dropped. In production the platform ships them to a log service.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
 
 volumes:
   grafana-data:
+  prometheus-data:
