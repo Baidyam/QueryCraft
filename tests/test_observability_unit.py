@@ -321,3 +321,17 @@ def test_history_backfills_old_lines(tmp_path: Path) -> None:
     )
     (h,) = load_history(tmp_path)
     assert h["accuracy"] == 0.75 and h["questions_hash"] == "qh"
+
+
+def test_api_requests_export_only_our_spans(spans: InMemorySpanExporter) -> None:
+    """FastAPI's built-in telemetry stays off: health checks and HTTP plumbing
+    must not reach Langfuse, only the spans QueryCraft creates."""
+    from tests.test_api_unit import ask, client
+
+    c, _ = client()
+    with c:
+        for _ in range(3):
+            assert c.get("/healthz").status_code == 200
+        assert ask(c).status_code == 200
+    names = {s.name for s in _finished(spans)}
+    assert not {n for n in names if n.startswith(("fastapi.", "GET ", "POST "))}, names

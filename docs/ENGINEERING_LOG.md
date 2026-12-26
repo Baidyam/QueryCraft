@@ -468,6 +468,22 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - No paid question was sent.
 - **Interview angle:** "Tests prove the parts; starting the whole stack together is still the only way to find what lives between them, like a log driver default or a tool that's on CI but not on your laptop."
 
+### 48. Dashboard showed 1 question after a 23-question demo
+- **Symptom:** after a demo run through the UI, the Grafana dashboard reported 1 question in the last 24 hours.
+- **Root cause:** the dashboard's *Source* filter was single-select and defaulted to `cli` (a choice from Phase C1, when the CLI was the only client). The demo's questions are recorded with source `api`: 23 in the audit trail, next to 1 from the CLI and 1,155 from eval runs.
+- **Fix:** *Source* is now multi-select with an *All* option and defaults to `api`, the product traffic. Panel queries use `source IN ($source)`, which is how Grafana renders a multi-value variable. The query test now expands it as a quoted list.
+- **Also checked:** Langfuse. The API container sends traces (host, keys and project set; no export errors), and `querycraft show` prints a direct trace link. Listing traces through Langfuse's API returned 403: these keys have no `traces:read` permission, which is fine for a service that only needs to write. The old read endpoints were also removed on 2026-11-16 in favor of `/api/public/v2/observations`. Cache hits have no trace by design.
+- **Verified by:** all 23 dashboard and alert queries run as `grafana_reader` on the throwaway DB. In the running Grafana, the Questions panel returns 23 for `api` and 1,179 for All.
+- **Interview angle:** "A dashboard default is a product decision. When the main client changed from CLI to API, the default had to change with it."
+
+### 49. Langfuse buried every question under health checks
+- **Symptom:** Langfuse showed ~9,300 observations in a day, almost all `GET /healthz`, `fastapi.endpoint`, `fastapi.dependencies` and `fastapi.serialization`, and only 35 `POST /v1/ask`. Finding one question's trace meant digging through noise.
+- **Root cause:** FastAPI 0.168 ships built-in OpenTelemetry that **switches itself on when a global tracer provider exists**. Our tracing setup creates one, so without any code change every HTTP request became a trace. The Docker health check hits `/healthz` every 10 seconds, and each request added 3–4 internal spans. It also made our `ask` span a child of `POST /v1/ask` instead of the trace root.
+- **Fix:** `FastAPI(telemetry={"tracing": False, "metrics": False, "logs": False})`. Traces are ours again: one `ask` root per question with its SQL and LLM spans. HTTP-level data is already in Prometheus. `logs` is off too, because FastAPI would export exception messages, which can contain question text, bypassing our PII redaction. The fastapi floor moved to 0.168, where the setting exists.
+- **Pitfall:** to prove the test catches the bug, I reverted the fix and then ran `git checkout` on the file, which also threw away the uncommitted fix. It was restored from a backup taken just before. Lesson: revert a single edit with the editor, not with `git checkout`, while changes are uncommitted.
+- **Verified by:** a unit test that makes three health checks and one question with an in-memory exporter, then asserts no `fastapi.*`, `GET` or `POST` spans. Without the fix it fails, listing exactly the spans from the screenshot. The API container was rebuilt with the fix.
+- **Interview angle:** "Upgrading a library changed what we export without a line of our code changing. Tracing needs a test for what must *not* be sent, not just for what must."
+
 ---
 
 ## Template for new entries

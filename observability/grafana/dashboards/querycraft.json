@@ -27,26 +27,17 @@
         "label": "Source",
         "query": "cli,eval,api",
         "current": {
-          "text": "cli",
-          "value": "cli"
+          "selected": true,
+          "text": [
+            "api"
+          ],
+          "value": [
+            "api"
+          ]
         },
-        "options": [
-          {
-            "text": "cli",
-            "value": "cli",
-            "selected": true
-          },
-          {
-            "text": "eval",
-            "value": "eval",
-            "selected": false
-          },
-          {
-            "text": "api",
-            "value": "api",
-            "selected": false
-          }
-        ]
+        "multi": true,
+        "includeAll": true,
+        "description": "Where questions came from: api (UI and API users), cli, eval (eval runs). Defaults to api, the product traffic."
       }
     ]
   },
@@ -89,7 +80,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count(*) AS questions FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source'"
+          "rawSql": "SELECT count(*) AS questions FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source)"
         }
       ],
       "fieldConfig": {
@@ -136,7 +127,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT 100.0 * avg((status IN ('answered', 'clarify'))::int) AS ok_pct FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source'"
+          "rawSql": "SELECT 100.0 * avg((status IN ('answered', 'clarify'))::int) AS ok_pct FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source)"
         }
       ],
       "fieldConfig": {
@@ -200,7 +191,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95_s FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source'"
+          "rawSql": "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95_s FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source)"
         }
       ],
       "fieldConfig": {
@@ -264,7 +255,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT coalesce(sum(cost_usd), 0) AS usd FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source'"
+          "rawSql": "SELECT coalesce(sum(cost_usd), 0) AS usd FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source)"
         }
       ],
       "fieldConfig": {
@@ -453,7 +444,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval, 0), status AS metric, count(*) AS value FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source' GROUP BY 1, 2 ORDER BY 1"
+          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval, 0), status AS metric, count(*) AS value FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source) GROUP BY 1, 2 ORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -501,7 +492,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval), percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95 FROM audit.queries WHERE $__timeFilter(created_at) AND source = '$source' GROUP BY 1 ORDER BY 1"
+          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval), percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95 FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source) GROUP BY 1 ORDER BY 1"
         }
       ],
       "fieldConfig": {

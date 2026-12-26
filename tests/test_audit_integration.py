@@ -323,7 +323,8 @@ def _expand_macros(sql: str) -> str:
         r"date_trunc('minute', \1) AS time",
         sql,
     )
-    return sql.replace("$source", "cli").replace("$budget", "5")
+    # Grafana renders a multi-value variable as a quoted list: 'api','cli'.
+    return sql.replace("$source", "'api','cli'").replace("$budget", "5")
 
 
 @pytest.mark.parametrize(("name", "sql"), _grafana_queries(), ids=lambda v: str(v)[:60])

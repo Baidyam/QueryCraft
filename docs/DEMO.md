@@ -85,8 +85,10 @@ Questions below passed in the latest eval run, so they're safe to show live.
 * Terminal: `uv run querycraft history` (or `.venv/bin/querycraft history`),
   then `querycraft show <id>` for one question: every SQL attempt, LLM call,
   cost and latency from the audit trail.
-* Langfuse: open the trace of the same question to show the prompt, the
-  model output and timings.
+* Langfuse: `querycraft show <id>` prints a direct link to the trace (or open
+  us.cloud.langfuse.com → your project → Tracing). Show the prompt, the model
+  output, tokens, cost and timings. Pick a question the model actually
+  answered: cache hits have no trace.
 
 **3. Operations (~1 min)**
 * Grafana → Dashboards → *QueryCraft: questions, latency, cost, failures*:
@@ -152,5 +154,6 @@ docker ps
 | `readyz` shows `audit_db` not ok | `make migrate` |
 | Answer says the LLM failed | check `OPENROUTER_API_KEY` in `.env` (no space after `=`), then `make api-up` to restart with it |
 | Answer says budget exceeded | `querycraft spend` shows the total; the demo key has $0.25/day |
-| Grafana dashboard empty | ask a few questions first; set the time range to "Last 1 hour" |
+| Grafana dashboard empty or shows too few questions | check the **Source** filter at the top left: `api` is the UI and API, `cli` the terminal, `eval` eval runs; pick **All** for everything. Then the time range, e.g. "Last 1 hour" |
+| Can't find a trace in Langfuse | Langfuse → your project → **Tracing** → filter *Name* = `ask` (traces from before 2026-12-26 also include health-check noise); or `querycraft show <id>` prints a direct link. Answers served from the cache have no trace: the model never ran |
 | A port is already in use | another copy is running: `docker ps`, stop it |
