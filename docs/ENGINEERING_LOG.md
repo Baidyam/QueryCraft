@@ -484,6 +484,14 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** a unit test that makes three health checks and one question with an in-memory exporter, then asserts no `fastapi.*`, `GET` or `POST` spans. Without the fix it fails, listing exactly the spans from the screenshot. The API container was rebuilt with the fix.
 - **Interview angle:** "Upgrading a library changed what we export without a line of our code changing. Tracing needs a test for what must *not* be sent, not just for what must."
 
+### 50. Reviewing Dependabot's first PRs: green CI isn't the same as a good update
+- **Context:** Dependabot (added in entry 46) opened three PRs. All passed CI.
+- **#10, hatchling ≥ 1.33.0:** build tool only, current release, skips the withdrawn 1.32.1. Merged.
+- **#8, checkout v4 → v7, setup-uv v6 → v7:** checkout v7 is current; its breaking changes (Node 24 runtime, credentials in a separate file) don't affect GitHub-hosted runners. But setup-uv was already at **v10.4.2**. Since v8 it publishes only exact, immutable tags (no `@v8`) as supply-chain protection, so Dependabot, which tracked a floating `@v6`, could only see the last floating tag, v7 from 2025. Replaced by pinning both actions to commit SHAs (checkout v7.0.1, setup-uv v10.4.2), like the release workflow. Every action in CI and release is now pinned, and Dependabot updates SHA pins. v10 changes cache defaults; CI sets `enable-cache: true` explicitly, so caching is unchanged.
+- **#9, psycopg ≥ 3.3.10:** raised the floor but its lockfile **downgraded** the driver from 3.3.11 to 3.3.10. 3.3.11 is current and not withdrawn, so the lockfile was built from stale data. Closed; the lock stays on 3.3.11.
+- **Verified by:** the inputs CI uses checked in each action's `action.yml` at the pinned commit; CI on the replacement PR.
+- **Interview angle:** "Automated dependency PRs still need review: one would have silently downgraded a database driver, another stopped three majors short because the action changed how it tags releases. CI passing says it builds, not that it's the right version."
+
 ---
 
 ## Template for new entries
