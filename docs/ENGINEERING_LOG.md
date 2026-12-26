@@ -468,6 +468,14 @@ Everything that had only been tested against the temporary Postgres was re-run o
   - No paid question was sent.
 - **Interview angle:** "Tests prove the parts; starting the whole stack together is still the only way to find what lives between them, like a log driver default or a tool that's on CI but not on your laptop."
 
+### 48. Dashboard showed 1 question after a 23-question demo
+- **Symptom:** after a demo run through the UI, the Grafana dashboard reported 1 question in the last 24 hours.
+- **Root cause:** the dashboard's *Source* filter was single-select and defaulted to `cli` (a choice from Phase C1, when the CLI was the only client). The demo's questions are recorded with source `api`: 23 in the audit trail, next to 1 from the CLI and 1,155 from eval runs.
+- **Fix:** *Source* is now multi-select with an *All* option and defaults to `api`, the product traffic. Panel queries use `source IN ($source)`, which is how Grafana renders a multi-value variable. The query test now expands it as a quoted list.
+- **Also checked:** Langfuse. The API container sends traces (host, keys and project set; no export errors), and `querycraft show` prints a direct trace link. Listing traces through Langfuse's API returned 403: these keys have no `traces:read` permission, which is fine for a service that only needs to write. The old read endpoints were also removed on 2026-11-16 in favor of `/api/public/v2/observations`. Cache hits have no trace by design.
+- **Verified by:** all 23 dashboard and alert queries run as `grafana_reader` on the throwaway DB. In the running Grafana, the Questions panel returns 23 for `api` and 1,179 for All.
+- **Interview angle:** "A dashboard default is a product decision. When the main client changed from CLI to API, the default had to change with it."
+
 ---
 
 ## Template for new entries

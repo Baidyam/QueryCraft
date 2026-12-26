@@ -213,6 +213,9 @@ the data source, the dashboard JSON and the alert rules are files reviewed like
 code, and the UI cannot edit them.
 
 **Dashboard "QueryCraft: questions, latency, cost, failures"**
+* **Source** filter (top left, multi-select): `api` (UI and API users, the
+  default), `cli`, `eval`, or All. Eval runs ask hundreds of questions at
+  once, so they're kept out of the default view.
 * Health: questions, answered rate, p95 latency, LLM cost, budget used, calls on
   backup or failed
 * Over time: questions by status, latency p50/p95, cost per interval, LLM calls
