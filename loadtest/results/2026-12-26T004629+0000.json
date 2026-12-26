@@ -1,0 +1,59 @@
+{
+  "at": "2026-12-26T00:46:29+00:00",
+  "config": {
+    "users": 50,
+    "seconds": 20.0,
+    "llm_ms": 1200,
+    "pool_max": 5,
+    "threads": 100,
+    "servers": 1,
+    "server": "uvicorn, 1 process per instance (separate from the load generator)"
+  },
+  "results": [
+    {
+      "scenario": "cached",
+      "users": 50,
+      "seconds": 20.3,
+      "requests": 7908,
+      "rps": 389.8,
+      "p50_ms": 71.0,
+      "p95_ms": 421.3,
+      "p99_ms": 846.2,
+      "ok": 7908,
+      "errors": {},
+      "cached": 7908,
+      "computed": 0,
+      "max_pool_waiting": 39
+    },
+    {
+      "scenario": "uncached",
+      "users": 50,
+      "seconds": 22.0,
+      "requests": 566,
+      "rps": 25.7,
+      "p50_ms": 1831.4,
+      "p95_ms": 2100.4,
+      "p99_ms": 2150.0,
+      "ok": 566,
+      "errors": {},
+      "cached": 0,
+      "computed": 566,
+      "max_pool_waiting": 0
+    },
+    {
+      "scenario": "burst",
+      "users": 50,
+      "seconds": 2.5,
+      "requests": 50,
+      "rps": 20.4,
+      "p50_ms": 2375.8,
+      "p95_ms": 2451.6,
+      "p99_ms": 2452.7,
+      "ok": 50,
+      "errors": {},
+      "cached": 49,
+      "computed": 1,
+      "max_pool_waiting": 0
+    }
+  ]
+}

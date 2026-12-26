@@ -1,0 +1,12 @@
+# Live service metrics (request rates, errors, latency, pools) from Prometheus.
+apiVersion: 1
+datasources:
+  - name: QueryCraft metrics
+    uid: querycraft-prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    access: proxy
+    isDefault: false
+    editable: false
+    jsonData:
+      timeInterval: 15s
