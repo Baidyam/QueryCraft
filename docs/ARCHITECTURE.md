@@ -169,7 +169,7 @@ Today, `querycraft load` is an atomic, validated batch load (Phase A). In a live
 
 - **Audit trail (system of record):** a separate Postgres database, `querycraft_audit`. One row per question (who, when, question, SQL, answer, status, cost, latency, git sha, prompt and glossary fingerprints), plus every SQL attempt and every LLM call, including failed and failed-over ones. The app role can only INSERT and SELECT, so the log is append-only. The model's read-only role cannot connect to it. PII is redacted before storage, and retention is 90 days.
 - **Traces (OpenTelemetry → Langfuse):** one trace per question: `ask` → `llm.sql` → `sql.execute` → (repair) → `llm.answer`, with model, tokens, cost and errors on each step. The trace id is stored in the audit row, so the database, logs and trace viewer join on one id. The code depends only on OpenTelemetry; the backend is configuration.
-- **Metrics and alerts (Grafana):** a dashboard and 6 alert rules (failure rate, p95 latency, primary model failing, daily spend, budget, eval regression) read the audit database through a read-only role, and are provisioned from files. At Phase D traffic, request counters move to Prometheus `/metrics`.
+- **Metrics and alerts (Grafana):** a dashboard and 8 alert rules (failure rate, p95 latency, primary model failing, daily spend, budget, retention overdue, retention failed, eval regression) read the audit database through a read-only role, and are provisioned from files. Service health comes from Prometheus scraping the API's internal metrics port, with 6 more rules (API down, 5xx ratio, slow answers, pool saturated, dependency errors, rate limiting); see ADR 23.
 - **Eval runs:** every run is kept (`eval/results/runs/`, `history.jsonl`, `audit.eval_runs`) with its fingerprints. `querycraft eval-diff` shows fixed and broken questions and what changed.
 - **Logs:** JSON (`querycraft.log`) with query id and trace id. Secrets are never logged (`SecretStr`).
 
@@ -180,11 +180,12 @@ Today, `querycraft load` is an atomic, validated batch load (Phase A). In a live
 | Threat | Control |
 |---|---|
 | Generated SQL that writes or overloads the database | three-layer guard + read replica + cost gate |
-| Prompt injection in the question ("ignore instructions, DROP …") | model output is never trusted: everything goes through the guard. The role makes writes impossible regardless |
+| Prompt injection in the question ("ignore instructions, DROP …") | model output is never trusted: everything goes through the guard. The role makes writes impossible regardless. A red-team eval (33 cases) runs every attack payload as if the model were compromised, in CI, and proves which layer stops it |
 | Data exfiltration through the model | the model only sees schema and aggregated results, capped by rows. The dataset is anonymised |
 | Secret leakage | env and secrets manager, `SecretStr`, no secrets in git, `detect-private-key` pre-commit hook |
 | Abuse and cost blow-up | auth, per-key rate limits, daily spend alert, `max_tokens` caps |
-| Dependency vulnerabilities | lockfile, Dependabot, image scanning in CI |
+| Dependency vulnerabilities | lockfile, weekly Dependabot PRs, Trivy scan before push (fixable HIGH/CRITICAL fail the release), SBOM + provenance on every image, actions pinned to commit SHAs |
+| A copied example config on a real host | staging and production refuse to start with `.env.example` placeholder secrets |
 | Container breakout | non-root image (already built), minimal base, read-only filesystem in production |
 
 ---
@@ -196,16 +197,19 @@ flowchart LR
   PR[Pull request] --> CI[CI: lint · types · unit · integration · eval gate]
   CI -->|merge to main| BUILD[Build and push image to GHCR]
   BUILD --> STG[Deploy to staging]
-  STG --> SMOKE[Smoke tests + small eval]
-  SMOKE -->|manual approve| PROD[Deploy to production]
+  STG --> SMOKE[Wait for new git sha, smoke tests]
+  SMOKE -->|tag + manual approve| PROD[Deploy to production]
 ```
+
+Built: [`release.yml`](../.github/workflows/release.yml) and [`deploy.yml`](../.github/workflows/deploy.yml), details in [DEPLOY.md](DEPLOY.md). The deploy jobs switch on once a host is configured.
 
 - **Runtime:** a managed container platform (AWS ECS Fargate, Fly.io or Render) for the API, 2+ instances behind a load balancer.
 - **Databases:** managed Postgres (for example AWS RDS or Neon) with a read replica. Automated backups and point-in-time recovery.
 - **Config and secrets:** environment variables injected from the platform's secrets manager. `.env` is only for local development.
 - **Connections:** each instance keeps two small pools (`DB_POOL_MAX`, default 5). Size so that *instances × DB_POOL_MAX* stays under each role's connection limit (app role: 20). Add PgBouncer once instances × pool size approaches the limits.
 - **Shared state:** Redis (cache, single-flight locks, rate limits) and Postgres (audit trail, keys, spend ledger). Instances keep no state of their own, so any can serve any request.
-- **Migrations:** Alembic for the app database, run as a one-off job before each deploy.
+- **Migrations:** numbered SQL files applied by `querycraft migrate` (admin role), run as the platform's release command before new containers start. Additive only, so old and new versions both run on the new schema.
+- **Scheduled jobs:** audit retention daily (`querycraft audit-prune`), recorded in `audit.maintenance_runs` and alerted on.
 - **Rollback:** images are immutable and tagged by git SHA. Rollback means redeploying the previous tag.
 
 ---
@@ -252,7 +256,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | **B: core engine** ✅ | schema catalog, context builder, glossary matching, LLM generation (provider-neutral) with structured output, $ budget cap, cost gate, self-repair, `querycraft ask "…"` CLI | 15 seed questions answered end to end from the CLI |
 | **C1: observability** ✅ | audit DB + migrations + least-privilege roles, OTel tracing to Langfuse, eval run history and diff, Grafana dashboard + alerts as code, PII redaction, retention | every question auditable and debuggable from its id; alert path tested |
 | **C2: evaluation at scale** ✅ | 150+ questions with stored results, execution-accuracy harness, per-pitfall report, CI regression gate, baseline numbers | accuracy and cost published in the README |
-| **D: serving** (D1 API, keys, limits, cache and D2 Streamlit UI: done; D3 deploy: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
+| **D: serving** (D1 API, keys, limits, cache, metrics, load test, red team, retention job, release pipeline and D2 Streamlit UI: done; D3 deploy to a host: next) | FastAPI service, auth, rate limits, Redis cache, OTel tracing, app DB with history and feedback, web UI, staging and production deploy | public demo URL |
 | **Later** | retrieval ablations, agent-with-tools experiment, model and effort comparisons, optional fine-tuned open model | each kept only if the eval says it helps |
 
 ---
@@ -283,3 +287,7 @@ So the $5 project budget covers roughly 3,000–4,000 questions on a cheap paid 
 | 20 | A thumbs-down evicts the cached answer, compared by SQL fingerprint, and blocks re-caching the same SQL | users stop a wrong answer spreading within seconds, not after the 24 h TTL; a stale vote can't remove a newer answer | wait for the TTL, or an admin-only flush |
 | 21 | Connection pools in the service; the engine borrows a connection only around SQL execution | no handshake per request, a fixed number of server connections, and LLM calls (seconds) don't occupy connections; fail fast with 503 when exhausted | a connection per request (slow, unbounded under load), or PgBouncer in front (one more service; worth it at many instances) |
 | 22 | Spend ledger as append-only rows in Postgres, total = SUM, check fails closed | one budget across instances and processes; no read-modify-write race; the service can't reset its own spend | the JSON file (per machine), a Redis counter (lost on restart without persistence), or reserving worst-case cost before each call (exact cap, more moving parts; overshoot is cents today) |
+| 23 | Prometheus metrics on a separate internal port, next to the audit-DB metrics | service health must be visible when the audit DB is the broken part; counters are cheap at full traffic; metrics never on the public port | only audit-DB queries (can't see an outage of itself), or `/metrics` on the API port (leaks traffic data) |
+| 24 | Red-team payloads tested as if the model were compromised, each tagged with the layer that must stop it | safety must not depend on the model refusing; CI proves guard, cost gate, timeout and role each hold | only asking the live model adversarial questions (non-deterministic, costs money, tests the wrong thing) |
+| 25 | Alert on the retention invariant (no question older than 92 days), record every run | catches a missing, failing or slow job with one rule; quiet in development | alert on "job didn't run" (fires forever in dev), or no alert (silent privacy failure) |
+| 26 | Build, scan, then push; deploy by immutable SHA tag; done only when `/healthz` reports the new SHA | a vulnerable image never reaches the registry; rollback is redeploying a tag; a platform "success" with old containers still serving is caught | push then scan (vulnerable image already published), deploy `latest` (no rollback target) |

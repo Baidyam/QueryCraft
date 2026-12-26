@@ -58,6 +58,7 @@ from querycraft.audit import RequestContext
 from querycraft.config import Settings
 from querycraft.pipeline import AskResult, QueryEngine
 from querycraft.pools import Connector, Pools
+from querycraft.runinfo import git_sha
 
 log = logging.getLogger(__name__)
 
@@ -485,9 +486,11 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     def ui() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    build_sha = git_sha()  # the deploy pipeline waits until this matches what it shipped
+
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
+        return {"status": "ok", "version": __version__, "git_sha": build_sha}
 
     @app.get("/readyz")
     def readyz(request: Request) -> JSONResponse:

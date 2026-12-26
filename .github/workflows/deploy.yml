@@ -1,0 +1,78 @@
+name: Deploy
+
+# Reusable: called by release.yml once the images are pushed. Platform
+# neutral: it calls the hosting platform's deploy webhook (Render, Railway,
+# Fly via a small relay, a self-hosted box running `docker compose pull && up`)
+# with the image tag, then proves the new build is live and healthy.
+#
+# The platform must run `querycraft migrate` (admin role) as its release/
+# pre-deploy command before starting the new API containers. Migrations are
+# additive (new tables and columns only), so the old version keeps working
+# while they run, and rolling back is redeploying the previous sha- tag.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      url:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    steps:
+      - name: Trigger the platform deploy
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.DEPLOY_HOOK_URL }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [ -z "$DEPLOY_HOOK_URL" ]; then
+            echo "::error::DEPLOY_HOOK_URL is not set for the ${{ inputs.environment }} environment"
+            exit 1
+          fi
+          tag="sha-${SHA::7}"
+          curl -fsS --max-time 30 -X POST -H "Content-Type: application/json" \
+            --data "{\"tag\": \"$tag\", \"sha\": \"$SHA\"}" "$DEPLOY_HOOK_URL" > /dev/null
+          echo "requested deploy of $tag"
+
+      - name: Wait for the new build to serve traffic
+        env:
+          BASE: ${{ inputs.url }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          # /healthz reports the commit the running container was built from.
+          for i in $(seq 1 60); do
+            live=$(curl -fsS --max-time 5 "$BASE/healthz" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("git_sha",""))' || true)
+            case "$SHA" in "$live"*) [ -n "$live" ] && { echo "live: $live"; exit 0; } ;; esac
+            echo "waiting ($i/60): live build is '${live:-unreachable}'"
+            sleep 10
+          done
+          echo "::error::$BASE never reported build $SHA"
+          exit 1
+
+      - name: Smoke test
+        env:
+          BASE: ${{ inputs.url }}
+        run: |
+          # Readiness checks the database pools, Redis and the audit DB.
+          curl -fsS --max-time 10 "$BASE/readyz"
+          echo
+          # Auth is enforced: a request without a key must be refused, not answered.
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+            -X POST -H "Content-Type: application/json" --data '{"question": "smoke"}' "$BASE/v1/ask")
+          [ "$code" = "401" ] || { echo "::error::/v1/ask without a key returned $code, expected 401"; exit 1; }
+          echo "smoke test passed"

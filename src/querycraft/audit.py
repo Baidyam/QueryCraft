@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
@@ -246,16 +246,77 @@ def add_feedback(
     return UUID(str(q["id"]))
 
 
-def prune(settings: Settings, days: int) -> int:
-    """Delete questions older than `days` (admin role: the app role cannot delete)."""
+@dataclass(frozen=True)
+class PruneResult:
+    cutoff: datetime
+    deleted: int
+    batches: int
+    dry_run: bool
+
+
+RETENTION_JOB = "audit-retention"
+
+
+def prune(
+    settings: Settings, days: int, *, batch_size: int = 5_000, dry_run: bool = False
+) -> PruneResult:
+    """Delete questions older than `days`; their attempts, LLM calls and feedback
+    cascade. Admin role only: the app role cannot delete.
+
+    Deletes in batches, each its own short transaction, so a large backlog
+    never holds locks or one huge WAL burst. The cutoff is fixed at the start,
+    so the loop ends even while new rows arrive. Every run, failed ones too, is
+    recorded in audit.maintenance_runs (an alert fires if none succeeds for
+    two days). Eval runs and the spend ledger are kept: the budget is the sum
+    of the ledger, so deleting rows would hand back spent money.
+    """
     audit_db = conninfo_to_dict(settings.require_app_url()).get("dbname")
     url = make_conninfo(settings.require_admin_url(), dbname=audit_db)
-    with psycopg.connect(url) as conn:
-        cur = conn.execute(
-            "DELETE FROM audit.queries WHERE created_at < now() - make_interval(days => %s)",
-            (days,),
+    started = datetime.now(UTC)
+    cutoff = started - timedelta(days=days)
+    deleted = batches = 0
+    with psycopg.connect(url, autocommit=True, connect_timeout=10) as conn:
+        try:
+            if dry_run:
+                row = conn.execute(
+                    "SELECT count(*) FROM audit.queries WHERE created_at < %s", (cutoff,)
+                ).fetchone()
+                deleted = int(row[0]) if row else 0
+            else:
+                while True:
+                    cur = conn.execute(
+                        "DELETE FROM audit.queries WHERE id IN (SELECT id FROM audit.queries"
+                        " WHERE created_at < %s ORDER BY created_at LIMIT %s)",
+                        (cutoff, batch_size),
+                    )
+                    if cur.rowcount <= 0:
+                        break
+                    deleted += cur.rowcount
+                    batches += 1
+        except psycopg.Error as e:
+            _record_run(conn, started, cutoff, deleted, dry_run, error=str(e).strip())
+            raise
+        _record_run(conn, started, cutoff, deleted, dry_run, error=None)
+    return PruneResult(cutoff=cutoff, deleted=deleted, batches=batches, dry_run=dry_run)
+
+
+def _record_run(
+    conn: psycopg.Connection[Any],
+    started: datetime,
+    cutoff: datetime,
+    deleted: int,
+    dry_run: bool,
+    *,
+    error: str | None,
+) -> None:
+    try:
+        conn.execute(
+            "INSERT INTO audit.maintenance_runs (job, started_at, cutoff, deleted, dry_run, ok,"
+            " error) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (RETENTION_JOB, started, cutoff, deleted, dry_run, error is None, error),
         )
-        return cur.rowcount
+    except psycopg.Error:
+        log.exception("could not record maintenance run", extra={"job": RETENTION_JOB})
 
 
 # --------------------------------------------------------------------- eval runs

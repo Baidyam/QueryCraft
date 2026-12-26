@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration loadtest test-db-down ask ci sample scorecard migrate observability-up observability-down serve ui api-up api-down
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration loadtest test-db-down ask ci sample scorecard migrate observability-up observability-down retention serve ui api-up api-down
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -44,6 +44,9 @@ migrate:  ## Create/upgrade the audit database, roles and tables
 	uv run querycraft db migrate
 
 OBS = docker compose -f docker-compose.yml -f serving/compose.yaml -f observability/compose.yaml
+
+retention:  ## Apply audit retention once (dry run: make retention ARGS=--dry-run)
+	uv run querycraft audit-prune $(ARGS)
 
 observability-up:  ## Start Grafana + Prometheus (dashboards, alerts, live API metrics)
 	$(OBS) up -d --wait grafana prometheus

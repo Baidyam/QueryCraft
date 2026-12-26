@@ -79,5 +79,28 @@ services:
       - ./data:/app/data:ro
     command: ["querycraft", "load", "--data-dir", "/app/data/olist"]
 
+  # Audit retention, one run then exit (admin role; the API never gets it).
+  # Schedule it daily with whatever runs jobs where this is deployed:
+  #   cron:      17 3 * * *  cd /srv/querycraft && docker compose run --rm retention
+  #   k8s:       a CronJob running `querycraft audit-prune`
+  #   PaaS:      the platform's cron/scheduled-job feature, same command
+  # Each run is recorded in audit.maintenance_runs; Grafana alerts if old rows
+  # pile up or the last run failed.
+  retention:
+    build: .
+    profiles: ["tools"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-olist}
+      APP_DATABASE_URL: postgresql://querycraft_app@db:5432/querycraft_audit  # names the audit DB only
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-90}
+      LOG_FORMAT: json
+    command: ["querycraft", "audit-prune"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
 volumes:
   pgdata:
