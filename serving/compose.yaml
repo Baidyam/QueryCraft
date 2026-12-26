@@ -48,6 +48,8 @@ services:
       # CLI and eval runs (when they set LLM_SPEND_STORE=postgres too).
       LLM_SPEND_STORE: postgres
       DB_POOL_MAX: ${DB_POOL_MAX:-5}
+      # Prometheus metrics on the compose network only (no `ports:` entry).
+      METRICS_PORT: "9100"
       TRACING_EXPORTER: ${TRACING_EXPORTER:-langfuse}
       LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}

@@ -1,4 +1,4 @@
-.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration test-db-down ask ci sample scorecard migrate observability-up observability-down serve ui api-up api-down
+.PHONY: help install up down reset-db load load-sample check-gold lint format typecheck test test-integration loadtest test-db-down ask ci sample scorecard migrate observability-up observability-down serve ui api-up api-down
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -43,11 +43,13 @@ scorecard:  ## Run the eval set live, score it and keep the run (spends ~$0.01)
 migrate:  ## Create/upgrade the audit database, roles and tables
 	uv run querycraft db migrate
 
-observability-up:  ## Start Grafana (dashboards + alerts on the audit database)
-	docker compose -f docker-compose.yml -f observability/compose.yaml up -d --wait grafana
+OBS = docker compose -f docker-compose.yml -f serving/compose.yaml -f observability/compose.yaml
 
-observability-down:  ## Stop Grafana
-	docker compose -f docker-compose.yml -f observability/compose.yaml stop grafana
+observability-up:  ## Start Grafana + Prometheus (dashboards, alerts, live API metrics)
+	$(OBS) up -d --wait grafana prometheus
+
+observability-down:  ## Stop Grafana and Prometheus
+	$(OBS) stop grafana prometheus
 
 serve:  ## Run the HTTP API locally (http://127.0.0.1:8000/docs)
 	uv run querycraft serve
@@ -71,6 +73,10 @@ TEST_DB_ENV = TEST_ADMIN_DATABASE_URL=postgresql://admin:test-admin-pw@localhost
 test-integration:  ## Integration tests on a throwaway database (never touches `db`)
 	docker compose --profile test up -d --wait db-test redis-test
 	$(TEST_DB_ENV) uv run pytest -m integration
+
+loadtest:  ## Load test on the throwaway DB + Redis, LLM simulated ($0): make loadtest ARGS="--users 50"
+	docker compose --profile test up -d --wait db-test redis-test
+	$(TEST_DB_ENV) uv run python scripts/loadtest.py $(ARGS)
 
 test-db-down:  ## Remove the throwaway test database and Redis
 	docker compose --profile test rm -sf db-test redis-test

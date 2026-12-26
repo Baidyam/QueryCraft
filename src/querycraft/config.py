@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     # Part of the cache key: bump it when the data is reloaded, so old answers expire.
     data_version: str = "olist-2018"
     api_key_cache_seconds: float = Field(default=60, ge=0)  # how fast a revocation applies
+    # Reuse a user's spent-today total for this long (the daily budget check).
+    api_spend_cache_seconds: float = Field(default=2, ge=0, le=60)
     api_max_question_chars: int = Field(default=500, ge=10, le=5_000)
     # Single-flight: identical new questions arriving together wait for the first
     # one's answer instead of each calling the LLM. The wait is bounded; after it
@@ -114,6 +116,14 @@ class Settings(BaseSettings):
     db_pool_min: int = Field(default=1, ge=0, le=50)
     db_pool_max: int = Field(default=5, ge=1, le=50)
     db_pool_timeout_seconds: float = Field(default=5, gt=0, le=60)
+    # Prometheus metrics on their own port, for the internal network only
+    # (never the public API port). 0 = off; the containers use 9100.
+    metrics_port: int = Field(default=0, ge=0, le=65_535)
+    # Worker threads for the API's (synchronous) endpoints. A question holds its
+    # thread while it waits for the LLM, so this caps the questions in flight
+    # per instance. The library default is 40; the load test found that limit
+    # (docs/LOADTEST.md). Threads that wait on I/O are cheap.
+    api_threads: int = Field(default=100, ge=1, le=1_000)
 
     @field_validator(
         "langfuse_public_key",

@@ -141,7 +141,7 @@ groups:
               editorMode: code
               format: table
               rawQuery: true
-              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM audit.queries"
+              rawSql: "SELECT coalesce(sum(cost_usd), 0) AS value FROM billing.llm_spend"
           - refId: C
             datasourceUid: __expr__
             model:
@@ -154,7 +154,7 @@ groups:
         execErrState: Error
         for: 0s
         annotations:
-          summary: "Recorded all-time LLM spend is above 4 USD of the 5 USD budget."
+          summary: "All-time LLM spend in the shared ledger (billing.llm_spend) is above 4 USD of the 5 USD budget."
           runbook: "Decide whether to raise LLM_BUDGET_USD; at 5 USD the client refuses new calls."
         labels:
           severity: critical

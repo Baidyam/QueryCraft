@@ -1,0 +1,29 @@
+{
+  "at": "2026-12-26T00:45:39+00:00",
+  "config": {
+    "users": 10,
+    "seconds": 20.0,
+    "llm_ms": 1200,
+    "pool_max": 5,
+    "threads": 100,
+    "servers": 1,
+    "server": "uvicorn, 1 process per instance (separate from the load generator)"
+  },
+  "results": [
+    {
+      "scenario": "cached",
+      "users": 10,
+      "seconds": 20.5,
+      "requests": 14213,
+      "rps": 694.0,
+      "p50_ms": 13.4,
+      "p95_ms": 17.5,
+      "p99_ms": 25.4,
+      "ok": 14213,
+      "errors": {},
+      "cached": 14213,
+      "computed": 0,
+      "max_pool_waiting": 1
+    }
+  ]
+}

@@ -1,0 +1,268 @@
+# Alert rules on the API's live Prometheus metrics (Phase D). The rules on the
+# audit database (querycraft-rules.yaml) cover answer quality and cost; these
+# cover the running service: up, errors, latency, saturation, dependencies, abuse.
+apiVersion: 1
+groups:
+- orgId: 1
+  name: querycraft-api
+  folder: QueryCraft
+  interval: 1m
+  rules:
+  - uid: qc-api-down
+    title: API down or not scraped
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: up{job="querycraft-api"}
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: lt
+            params:
+            - 1
+    noDataState: Alerting
+    execErrState: Error
+    for: 1m
+    annotations:
+      summary: Prometheus cannot scrape the API for 1 minute (the process is down, or the metrics port is unreachable).
+      runbook: Check `docker compose ps` / the platform's instance list and the API logs; /healthz should answer.
+    labels:
+      severity: critical
+      service: querycraft
+  - uid: qc-api-5xx
+    title: API 5xx ratio above 5%
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: (100 * sum(rate(querycraft_http_requests_total{status=~"5.."}[5m])) / sum(rate(querycraft_http_requests_total[5m]))) and on() (sum(increase(querycraft_http_requests_total[5m])) >= 10)
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 5
+    noDataState: OK
+    execErrState: Error
+    for: 5m
+    annotations:
+      summary: More than 5% of API requests returned 5xx over 5 minutes (min 10 requests).
+      runbook: 502 = LLM provider down (failover exhausted); 503 = budget, ledger, pool or auth backend; see `querycraft_dependency_errors_total` and the API logs.
+    labels:
+      severity: critical
+      service: querycraft
+  - uid: qc-api-latency
+    title: Slow /v1/ask (p95 > 30 s)
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: histogram_quantile(0.95, sum by (le) (rate(querycraft_http_request_duration_seconds_bucket{route="/v1/ask"}[10m])))
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 30
+    noDataState: OK
+    execErrState: Error
+    for: 10m
+    annotations:
+      summary: 95th percentile of /v1/ask latency is above 30 s for 10 minutes.
+      runbook: 'Compare with the audit dashboard''s latency panels: LLM slowness (model, failover) or database (pool waits, slow SQL)?'
+    labels:
+      severity: warning
+      service: querycraft
+  - uid: qc-pool-saturated
+    title: Database pool saturated
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: max(querycraft_db_pool_requests_waiting)
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
+    noDataState: OK
+    execErrState: Error
+    for: 2m
+    annotations:
+      summary: Requests have been waiting for a database connection for 2 minutes.
+      runbook: Raise DB_POOL_MAX (within the role's connection limit) or add instances; check for slow queries holding connections.
+    labels:
+      severity: warning
+      service: querycraft
+  - uid: qc-dependency-errors
+    title: Redis or database errors
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: sum(increase(querycraft_dependency_errors_total[5m]))
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
+    noDataState: OK
+    execErrState: Error
+    for: 5m
+    annotations:
+      summary: The API keeps hitting errors from Redis or a database (it fails open or closed per control, but something is broken).
+      runbook: '`sum by (dependency) (increase(querycraft_dependency_errors_total[5m]))` names it; check that service''s health.'
+    labels:
+      severity: warning
+      service: querycraft
+  - uid: qc-rate-limited
+    title: Many requests rate-limited
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: querycraft-prometheus
+      model:
+        refId: A
+        expr: sum(increase(querycraft_http_requests_total{route="/v1/ask",status="429"}[10m]))
+        instant: true
+        range: false
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        refId: B
+        type: reduce
+        expression: A
+        reducer: last
+        settings:
+          mode: dropNN
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: B
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 50
+    noDataState: OK
+    execErrState: Error
+    for: 0s
+    annotations:
+      summary: 'More than 50 questions were refused with 429 in 10 minutes: a misbehaving client or abuse.'
+      runbook: Find the key in the API logs (user field) and revoke it with `querycraft keys revoke` if needed.
+    labels:
+      severity: warning
+      service: querycraft
