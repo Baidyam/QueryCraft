@@ -514,6 +514,7 @@ Everything that had only been tested against the temporary Postgres was re-run o
 ### 54. Alert email: one contact point, two receivers
 - **Change:** the `querycraft-oncall` contact point now has an **email** receiver next to the webhook; every alert goes to both. Addresses come from `ALERT_EMAILS` (`;`-separated), and Grafana sends through an SMTP server configured with `SMTP_*` in `.env`.
 - **Decisions:** `ALERT_WEBHOOK_URL` can't hold email addresses (it's a URL), so email is its own receiver. Real addresses live only in the git-ignored `.env`; the repo has variable names and `example.com` placeholders. The compose file gives `ALERT_EMAILS` a placeholder default because Grafana refuses to provision an email receiver with no address, which would stop it starting. SMTP is off until configured, so alerts still fire and failed deliveries are logged.
+- **Pitfall:** the check that no real address was committed first used `grep --include=*.py ...` in zsh, which expands `*.py` itself and aborted with "no matches found"; the check silently didn't run. Redone with `git grep` on the pushed commit: no match. Lesson: privacy checks run on what git actually has (`git grep <pattern> HEAD`), and a check that errors counts as failed, not passed.
 - **Verified by:** Grafana started with the new provisioning and its API lists both receivers (email with 4 addresses). A unit test checks the addresses come from the environment and that the default exists. Delivery needs SMTP credentials, which only the owner can add.
 
 ---

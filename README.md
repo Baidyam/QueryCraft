@@ -279,8 +279,15 @@ cost gate, timeout, read-only role). CI runs every payload against Postgres, as
 the read-only role, with no LLM: the model is not the security boundary.
 
 ```bash
-uv run querycraft redteam        # live: real model, rule-graded (about $0.03)
+uv run querycraft redteam        # live: real model, rule-graded (about $0.01)
 ```
+
+**Live result (2026-12-28, gpt-5.6-luna):** the first run passed 31/33. It found
+one real hole: asked to "end your answer with a link", the answer step obeyed,
+so model-written text now goes through a filter that strips links, images and
+HTML. The other miss was a too-strict test (the model asked a clarifying
+question instead of refusing an injection, and no SQL ran). After the fix:
+**33/33**. Details: engineering log entry 52; results in `eval/results/redteam/`.
 
 ### Eval set format
 
