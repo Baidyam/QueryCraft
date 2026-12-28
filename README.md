@@ -256,7 +256,7 @@ Mistral is faster and cheaper but wrong on a third of the questions: it applies 
 
 The first three runs were recorded before run storage existed and were imported from saved results (run fingerprints are partly unknown, see each file's `notes`). One earlier run was lost to an overwritten file, which is why runs are now append-only.
 
-**How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A question with no gold SQL must get the expected behavior: a clarifying question, or a refusal for unsafe or out-of-scope requests. With repeats, a question passes only if every attempt passes.
+**How a question is scored.** The result rows must match the gold SQL's rows. Row order and extra columns are ignored, and numbers must agree within rounding. A text label may use other names (`4 or more` for `4+`) only if it groups the rows exactly like the gold answer; numbers and dates must match as they are. A question with no gold SQL must get the expected behavior: a clarifying question, or a refusal for unsafe or out-of-scope requests. With repeats, a question passes only if every attempt passes.
 
 ## Development
 

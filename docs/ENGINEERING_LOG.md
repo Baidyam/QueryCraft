@@ -525,6 +525,14 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Pattern worth fixing in the scorer:** four questions so far failed only on a text label. An option is to stop requiring text label columns to match when the numeric columns already match row for row. Not done yet: it changes how every run is scored and needs its own review.
 - **Verified by:** re-ran q113's gold and all three predicted queries on the dev DB: same numbers, label differs. `querycraft eval-gate` against main's history passes.
 
+### 56. Scorer: correct answers kept failing on label names
+- **Symptom:** four times now (q095/q114/q141 in entry 36, q041 in 53, q113 in 55) a correct answer failed because a text label differed from the gold SQL's: `used_voucher` vs `voucher`, with identical numbers. Fixing gold one question at a time costs a paid run each time and doesn't stop the next one.
+- **Root cause:** the scorer requires every gold column, labels included, to match some predicted column exactly. A model has no way to guess a label's spelling, so the test measured spelling, not correctness.
+- **Fix:** `results_match` now accepts an unmatched gold **text** column when the prediction has the same groups under other names. All of these must hold, otherwise it fails as before: only text columns are unmatched (numbers and dates still match as they are); the matched non-text columns identify each row uniquely, so gold and predicted rows pair up exactly; each gold label pairs with exactly one predicted label and no two share one; and a gold label that also appears in the prediction must pair with itself, so swapped labels still fail. q113's gold also returns only the numbers, as asked.
+- **Verified by:** for free, every saved prediction from all 10 earlier runs re-executed against the current gold and scored by the old and the new scorer: 6 attempts flip, all fail to pass, all real label differences with identical numbers (q148 `one_time` vs `one_time_customer` in 4 runs, q146 `4+` vs `4 or more`). Nothing flips from pass to fail. Unit tests cover renamed labels passing, and swapped labels, merged labels, unpairable rows, labels-only results, different numbers and dates still failing.
+- **Trade-off:** the scorer can't read meaning, so a prediction that pairs every group with a brand-new wrong name would pass. Numbers must still match row for row, which makes that very unlikely, and the overlap rule catches the common swap.
+- **Interview angle:** "When the same false failure shows up four times, fix the test, not the fourth answer key. Then prove the new rule on all recorded predictions before trusting it: it changed 6 results out of about 1,600, all in the right direction."
+
 ---
 
 ## Template for new entries

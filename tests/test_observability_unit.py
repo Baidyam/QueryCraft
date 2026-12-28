@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -179,6 +180,24 @@ def test_calls_outside_a_question_are_not_collected() -> None:
         ([(1,), (2,)], [(2,), (1,)], True),  # row order
         ([(1,)], [(1,), (2,)], False),  # row count
         ([(5.0,)], [(6.0,)], False),
+        # renamed labels: same groups, other names (q113)
+        (
+            [("no_voucher", 138.51), ("voucher", 109.87)],
+            [("no_voucher", 94454, 138.51), ("used_voucher", 3745, 109.87)],
+            True,
+        ),
+        ([("on_time", 7.1), ("late", 2.0)], [(7.1, "On time"), (2.0, "Late")], True),
+        # ...but these must still fail:
+        (  # swapped: a gold label that exists in the prediction must pair with itself
+            [("no_voucher", 138.51), ("voucher", 109.87)],
+            [("used_voucher", 138.51), ("no_voucher", 109.87)],
+            False,
+        ),
+        ([("a", 1), ("b", 2)], [("x", 1), ("x", 2)], False),  # two labels merged into one
+        ([("a", 1), ("b", 1)], [("x", 1), ("y", 1)], False),  # rows can't be paired
+        ([("a",), ("b",)], [("x",), ("y",)], False),  # labels only: nothing to pair on
+        ([("a", 1), ("b", 2)], [("x", 1), ("y", 3)], False),  # numbers differ
+        ([(dt.date(2017, 1, 1), 5)], [(dt.date(2017, 2, 1), 5)], False),  # dates never relaxed
     ],
 )
 def test_results_match(gold: list[tuple[Any, ...]], pred: list[tuple[Any, ...]], ok: bool) -> None:
