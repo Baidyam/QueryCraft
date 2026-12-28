@@ -29,6 +29,45 @@
 
 ## 2. System overview
 
+<a href="images/system-design.png"><img src="images/system-design.png" width="100%" alt="QueryCraft system design"></a>
+
+How to read it:
+* **The numbered cyan badges are one uncached question, start to finish:**
+  1 the analyst asks, 2 the API gateway checks the key and limits and looks in
+  the answer cache, 3 on a miss the engine takes over, 4 it builds the prompt
+  context, 5 **LLM call 1** drafts the SQL, 6 the SQL guard checks it, 7 the
+  safe executor runs it read-only on Postgres, 8 the rows (or the error) come
+  back to the engine, 9 **LLM call 2** turns the question and the rows into a
+  plain-English answer, 10 the answer goes back with the SQL and a chart. A
+  rejected or failing query goes back to the model with the reason (repair
+  loop, at most 2 times). A cache hit skips straight to the answer.
+* **A, online request path** and **B, controlled execution:** the components
+  on that route. Ambiguous or out-of-scope questions go back to the person
+  (amber).
+* **C, state:** Redis, keys and the spend ledger, secrets and roles, the data
+  loader, and the audit DB, which records every request (dashed purple).
+* **D, operations:** evaluation, release, and the three observability tools,
+  joined by green dotted telemetry lines:
+  * **Langfuse** gets a trace per question. The components tagged `trace`
+    (engine, model gateway, safe executor) send spans over OTLP: prompt, SQL,
+    tokens, cost and latency of each step.
+  * **Prometheus** scrapes the API's metrics (tagged `metrics`) on port 9100
+    every 15 s: requests, latency, cache hits, DB pool saturation.
+  * **Grafana** reads the audit DB and Prometheus for its dashboards and
+    runs the 14 alert rules, which notify the on-call webhook.
+
+Source: `scripts/make_system_design.py`. To regenerate the SVG and the PNG
+(macOS; the PNG is 4000 x 2500):
+
+```bash
+python scripts/make_system_design.py > docs/images/system-design.svg
+sed 's/viewBox="0 0 2000 1250" width="2000" height="1250"/viewBox="0 -375 2000 2000" width="1000" height="1000"/' docs/images/system-design.svg > /tmp/square.svg
+qlmanage -t -s 4000 -o /tmp /tmp/square.svg
+sips -c 2500 4000 /tmp/square.svg.png --out docs/images/system-design.png
+```
+
+The diagram below is the earlier, simpler flow.
+
 ```mermaid
 flowchart LR
   U[User / web UI] -->|HTTPS + API key or JWT| GW[API service<br/>FastAPI]

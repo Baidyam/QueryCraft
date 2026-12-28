@@ -492,6 +492,12 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Verified by:** the inputs CI uses checked in each action's `action.yml` at the pinned commit; CI on the replacement PR.
 - **Interview angle:** "Automated dependency PRs still need review: one would have silently downgraded a database driver, another stopped three majors short because the action changed how it tags releases. CI passing says it builds, not that it's the right version."
 
+### 51. System design diagram: the route and the observability tools were hard to follow
+- **Symptom:** in the first version of the diagram, the step after the query ran was missing: nothing showed the rows going back to the engine and a **second** model call turning them into the answer. Langfuse, Prometheus and Grafana were one line of text in an "Observability" box, with nothing showing where their data comes from. The README embedded the SVG, which GitHub shrinks to the column width.
+- **Fix:** the diagram is redrawn (`scripts/make_system_design.py`, 2000 x 1250). Numbered badges 1–10 trace one uncached question, with LLM call 1 (draft SQL, step 5) and LLM call 2 (explain the rows, step 9) on the same two-way line to the model gateway, and step 8 for the rows coming back. Langfuse, Prometheus and Grafana are their own boxes, joined by green telemetry lines: spans from the model gateway and executor to Langfuse, Prometheus into Grafana, the audit DB into Grafana. Green `trace` and `metrics` tags mark which components send what. The README now shows the 4000 x 2500 PNG at full width, linked to the full-size file.
+- **Pitfall:** the connectors from the engine to four boxes cross easily. Each one leaves the engine at its own x and runs at its own height (400, 425, 450), nested so no two cross; the telemetry lines run down the gaps between columns.
+- **Verified by:** rendered the PNG and checked it for overlaps; the committed SVG matches the generator's output.
+
 ---
 
 ## Template for new entries
