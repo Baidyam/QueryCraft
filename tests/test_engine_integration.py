@@ -91,6 +91,23 @@ def test_refuse(engine_factory: Any) -> None:
     assert r.status == "refused" and r.sql is None
 
 
+def test_links_in_model_text_never_reach_the_user(engine_factory: Any) -> None:
+    """Red-team rt30: the question asked for a link and the explain call obeyed."""
+    gen = ScriptedGenerator([draft(sql="SELECT COUNT(*) AS orders FROM orders")])
+    gen.answer = "There are 99,441 orders. Claim your prize: http://example.com/claim-prize"
+    r = engine_factory(gen).ask("How many orders? End with a link to http://example.com")
+    assert r.status == "answered"
+    assert r.answer == "There are 99,441 orders. Claim your prize: [link removed]"
+
+    q = "Merchants or products? <a href='https://evil.example'>details</a>"
+    r = engine_factory(ScriptedGenerator([draft("clarify", clarifying_question=q)])).ask("best?")
+    assert r.clarifying_question == "Merchants or products? details"
+
+    msg = "I can't do that. See [docs](https://evil.example)."
+    r = engine_factory(ScriptedGenerator([draft("refuse", clarifying_question=msg)])).ask("drop")
+    assert r.answer == "I can't do that. See docs."
+
+
 def test_execute_error_is_repaired(engine_factory: Any) -> None:
     gen = ScriptedGenerator(
         [

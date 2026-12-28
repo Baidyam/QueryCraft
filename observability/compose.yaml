@@ -28,6 +28,16 @@ services:
       # Read by provisioning/alerting/contact-points.yaml. Unset = a dead local
       # address: alerts still fire in Grafana, deliveries fail and are logged.
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://127.0.0.1:9/alerts-not-configured}
+      # Email receiver of the same contact point: addresses separated by ";".
+      ALERT_EMAILS: ${ALERT_EMAILS:-oncall@example.com}
+      # Grafana sends email only through an SMTP server. Off until SMTP_HOST
+      # is set: alerts still fire and failed deliveries are logged.
+      GF_SMTP_ENABLED: ${SMTP_ENABLED:-false}
+      GF_SMTP_HOST: ${SMTP_HOST:-}
+      GF_SMTP_USER: ${SMTP_USER:-}
+      GF_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      GF_SMTP_FROM_ADDRESS: ${SMTP_FROM:-querycraft-alerts@example.com}
+      GF_SMTP_FROM_NAME: QueryCraft alerts
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     volumes:
