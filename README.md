@@ -6,9 +6,9 @@ Natural-language analytics over the Olist Brazilian e-commerce dataset
 (~100k orders, 9 tables, 1.5M rows), with a custom evaluation set and layered
 safety controls so model-generated SQL can never damage or overload the database.
 
-![QueryCraft system design: request path, controlled execution, state, operations](docs/images/system-design.svg)
+<a href="docs/images/system-design.png"><img src="docs/images/system-design.png" width="100%" alt="QueryCraft system design: the numbered route of one question (ask, cache, engine, LLM call 1 drafts SQL, guard, read-only run, rows back, LLM call 2 explains the rows, answer), state stores, and Langfuse, Prometheus and Grafana"></a>
 
-*Full system design. Every number on it is measured or configured in this repo; details in [ARCHITECTURE.md](docs/ARCHITECTURE.md).*
+*Full system design (click for full size). Follow the numbered cyan badges for one question: the engine calls the model twice, once to draft the SQL (5) and once to explain the rows it got back (9). Green dotted lines are telemetry: spans go to Langfuse, Prometheus scrapes the API's metrics, and Grafana reads the audit DB and Prometheus for dashboards and alerts. Every number on it is measured or configured in this repo; details in [ARCHITECTURE.md](docs/ARCHITECTURE.md).*
 
 ## Documentation
 

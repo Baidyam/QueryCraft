@@ -2,8 +2,10 @@
 
     python scripts/make_system_design.py > docs/images/system-design.svg
 
-Edit the boxes here, not the SVG: positions are coordinates in a 2000 x 1125
-canvas, and every number on the diagram should match the docs.
+Edit the boxes here, not the SVG: positions are coordinates in a 2000 x 1250
+canvas, and every number on the diagram should match the docs. The numbered
+cyan badges are the route of one uncached question, step 1 to step 10.
+docs/ARCHITECTURE.md explains how to render the PNG from the SVG.
 """
 
 # ruff: noqa: E501  (inline SVG icon paths read better unbroken)
@@ -12,10 +14,10 @@ from __future__ import annotations
 import sys
 from html import escape
 
-W, H = 2000, 1125
-CYAN, AMBER, PURPLE = "#22d3ee", "#fbbf24", "#a78bfa"
+W, H = 2000, 1250
+CYAN, AMBER, PURPLE, GREEN = "#22d3ee", "#fbbf24", "#a78bfa", "#34d399"
 BG, PANEL, PANEL_STROKE = "#0a1020", "#0e1930", "#1e3a5f"
-BOX, BOX_STROKE = "#111f3a", "#2d4f7c"
+BOX, BOX_STROKE, OBS_STROKE = "#111f3a", "#2d4f7c", "#0f766e"
 TITLE, BODY, MUTED = "#f1f5f9", "#c3d0e6", "#8ea3c4"
 FONT = "Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 
@@ -46,8 +48,23 @@ def text(
 def badge(
     x: float, y: float, label: str, fill: str = "#3b82f6", r: float = 15, size: float = 14
 ) -> None:
-    add(f'<circle cx="{x}" cy="{y}" r="{r}" fill="{fill}"/>')
+    add(f'<circle cx="{x}" cy="{y}" r="{r}" fill="{fill}" stroke="{BG}" stroke-width="2"/>')
     text(x, y + size * 0.36, label, size=size, fill="#0a1020", weight=700, anchor="middle")
+
+
+def step(x: float, y: float, n: str) -> None:
+    """A numbered stop on the route of one uncached question."""
+    badge(x, y, n, fill=CYAN, r=13, size=13 if len(n) == 1 else 12)
+
+
+def pill(cx: float, cy: float, s: str) -> None:
+    """A small green tag: this component sends telemetry (trace or metrics)."""
+    w = 16 + len(s) * 7.6
+    add(
+        f'<rect x="{cx - w / 2}" y="{cy - 11}" width="{w}" height="22" rx="11"'
+        f' fill="#052e2b" stroke="{GREEN}" stroke-width="1.5"/>'
+    )
+    text(cx, cy + 4.5, s, size=12.5, fill=GREEN, weight=700, anchor="middle")
 
 
 def panel(y: float, h: float, letter: str, title: str) -> None:
@@ -70,10 +87,10 @@ ICONS = {
     "person": '<circle cx="0" cy="-7" r="6"/><path d="M-11 12 a11 9 0 0 1 22 0 z"/>',
     "lock": '<rect x="-10" y="-2" width="20" height="15" rx="2"/><path d="M-6 -2 V-7 a6 6 0 0 1 12 0 V-2" fill="none" stroke-width="2.4"/>',
     "check": '<rect x="-11" y="-11" width="22" height="22" rx="3" fill="none" stroke-width="2.3"/><path d="M-6 0 L-1 5 L7 -5" fill="none" stroke-width="2.6"/>',
-    "bars": '<rect x="-11" y="-2" width="5" height="13"/><rect x="-3" y="-10" width="5" height="21"/><rect x="5" y="-5" width="5" height="16"/>',
-    "gear": '<circle cx="0" cy="0" r="7" fill="none" stroke-width="5" stroke-dasharray="4 2.3"/><circle cx="0" cy="0" r="3"/>',
     "cycle": '<path d="M10 -4 A11 11 0 0 0 -9 -6 M-10 4 A11 11 0 0 0 9 6" fill="none" stroke-width="2.6"/><path d="M-12 -11 L-9 -6 L-4 -8 M12 11 L9 6 L4 8" fill="none" stroke-width="2.4"/>',
     "load": '<path d="M0 -12 V6 M-7 0 L0 7 L7 0" fill="none" stroke-width="2.6"/><path d="M-11 12 H11" fill="none" stroke-width="2.6"/>',
+    "gauge": '<path d="M-12 6 A12 12 0 0 1 12 6" fill="none" stroke-width="2.6"/><path d="M0 6 L6 -5" fill="none" stroke-width="2.6"/><circle cx="0" cy="6" r="2.6"/>',
+    "chart": '<rect x="-12" y="-11" width="24" height="22" rx="3" fill="none" stroke-width="2.2"/><path d="M-8 6 L-3 0 L2 3 L8 -6" fill="none" stroke-width="2.4"/>',
 }
 
 
@@ -92,9 +109,8 @@ def box(
     title: str,
     lines: list[str],
     ico: str | None = None,
-    num: str | None = None,
-    title_size: float = 19,
     stroke: str = BOX_STROKE,
+    ico_color: str = "#93c5fd",
 ) -> None:
     add(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{BOX}"'
@@ -102,26 +118,24 @@ def box(
     )
     tx = x + 18
     if ico:
-        icon(ico, x + 30, y + 34)
+        icon(ico, x + 30, y + 34, ico_color)
         tx = x + 56
-    text(tx, y + 41, title, size=title_size, fill=TITLE, weight=700)
-    if num:
-        badge(x + w - 30, y, num, fill="#38bdf8", r=14, size=13)
+    text(tx, y + 41, title, size=19, fill=TITLE, weight=700)
     for i, line in enumerate(lines):
         text(x + 18, y + 72 + i * 22, line)
 
 
-def store(x: float, y: float, w: float, h: float, title: str, sub: str | None = None) -> None:
+def store(x: float, y: float, w: float, h: float, title: str, sub: str) -> None:
     add(
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{BOX}"'
         f' stroke="{BOX_STROKE}" stroke-width="1.5"/>'
     )
     icon("db", x + 30, y + h / 2 + 1)
-    if sub:
-        text(x + 56, y + h / 2 - 4, title, size=17, fill=TITLE, weight=700)
-        text(x + 56, y + h / 2 + 17, sub, size=13.5)
-    else:
-        text(x + 56, y + h / 2 + 6, title, size=17, fill=TITLE, weight=700)
+    text(x + 56, y + h / 2 - 4, title, size=17, fill=TITLE, weight=700)
+    text(x + 56, y + h / 2 + 17, sub, size=13.5)
+
+
+MARKERS = {CYAN: "c", AMBER: "a", PURPLE: "p", GREEN: "g"}
 
 
 def arrow(
@@ -132,8 +146,12 @@ def arrow(
     width: float = 3,
 ) -> None:
     d = "M" + " L".join(f"{px},{py}" for px, py in points)
-    marker = {CYAN: "c", AMBER: "a", PURPLE: "p"}[color]
-    dash = ' stroke-dasharray="8 6"' if dashed else ""
+    marker = MARKERS[color]
+    dash = ""
+    if color == GREEN:
+        dash = ' stroke-dasharray="1 7" stroke-linecap="round"'
+    elif dashed:
+        dash = ' stroke-dasharray="8 6"'
     start = f' marker-start="url(#{marker}s)"' if both else ""
     add(
         f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{width}"{dash}'
@@ -153,6 +171,10 @@ def label(
     text(x, y, s, size=size, fill=color, weight=weight, anchor=anchor)
 
 
+def note(x: float, y: float, s: str, anchor: str = "middle") -> None:
+    text(x, y, s, size=13.5, fill=MUTED, anchor=anchor, italic=True)
+
+
 # ------------------------------------------------------------------ document
 add(
     f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}"'
@@ -160,12 +182,14 @@ add(
 )
 add("<title id='t'>QueryCraft system design</title>")
 add(
-    "<desc id='d'>Request path from analyst through API gateway, answer cache, engine, SQL guard"
-    " and safe executor to the answer; controlled execution with prompt context, model gateway,"
-    " read-only Postgres and human in the loop; state stores; production operations.</desc>"
+    "<desc id='d'>Route of one question: analyst, API gateway, answer cache, engine; the engine"
+    " builds prompt context, asks the model for SQL (LLM call 1), checks it with the SQL guard,"
+    " runs it on read-only Postgres through the safe executor, gets the rows back, asks the model"
+    " to explain the rows (LLM call 2) and returns the answer. State stores, data loading,"
+    " Langfuse traces, Prometheus metrics and Grafana dashboards and alerts.</desc>"
 )
 add("<defs>")
-for key, color in (("c", CYAN), ("a", AMBER), ("p", PURPLE)):
+for color, key in MARKERS.items():
     add(
         f'<marker id="{key}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5"'
         f' markerHeight="5.5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="{color}"/></marker>'
@@ -187,27 +211,28 @@ text(
 )
 
 # ======================================================= A. online request path
-panel(60, 270, "A", "ONLINE REQUEST PATH")
+panel(60, 260, "A", "ONLINE REQUEST PATH")
 Y, BH = 120, 150
-box(40, Y, 200, BH, "Analyst", ["Streamlit UI", "HTTP API / CLI", "PM · ops · finance"], ico="user")
+AY = Y + 75  # arrow height in row A
+box(40, Y, 240, BH, "Analyst", ["Streamlit UI", "HTTP API / CLI", "PM · ops · finance"], ico="user")
 box(
-    285,
+    320,
     Y,
-    285,
+    330,
     BH,
-    "API gateway + identity",
+    "API gateway",
     [
         "API keys (SHA-256 hashed)",
         "per-key rate limit · daily $ limit",
         "1,000-char cap · CSP headers",
     ],
     ico="shield",
-    num="1",
 )
+pill(580, Y, "metrics")
 box(
-    615,
+    690,
     Y,
-    285,
+    330,
     BH,
     "Answer cache",
     [
@@ -216,27 +241,86 @@ box(
         "+ model + data version",
     ],
     ico="db",
-    num="2",
 )
 box(
-    965,
+    1080,
     Y,
-    300,
+    440,
     BH,
     "Engine (orchestrator)",
     [
         "intent: answer · clarify · refuse",
-        "schema + glossary context",
-        "repair loop ≤ 2 · $ budget",
+        "LLM call 1 drafts SQL → guard → run it",
+        "LLM call 2 turns the rows into the answer",
     ],
     ico="route",
-    num="3",
 )
+pill(1470, Y, "trace")
 box(
-    1330,
+    1580,
     Y,
-    290,
+    380,
     BH,
+    "Answer to analyst",
+    [
+        "the SQL it ran · auto chart · rows",
+        "plain-English answer (from call 2)",
+        "or a clarifying question / refusal",
+    ],
+    ico="chat",
+)
+
+arrow([(280, AY), (318, AY)])
+step(300, AY - 30, "1")
+arrow([(650, AY), (688, AY)])
+step(670, AY - 30, "2")
+arrow([(1020, AY), (1078, AY)])
+step(1050, AY - 30, "3")
+label(1050, AY + 27, "MISS", size=13.5)
+arrow([(1520, AY), (1578, AY)])
+step(1550, AY - 30, "10")
+# HIT path over the top
+arrow([(855, Y), (855, 100), (1770, 100), (1770, Y - 2)])
+label(
+    1310, 93, "HIT · single-flight: 100 identical questions → 1 model call · still audited", size=14
+)
+note(855, 296, "stored only if answered and its SQL passed the guard · 👎 evicts it")
+
+# ===================================================== B. controlled execution
+panel(335, 400, "B", "CONTROLLED EXECUTION")
+L1, L2, L3 = 400, 425, 450  # connector levels under the engine
+BY, BBH = 480, 130
+SY, SH = 640, 62  # stores under the boxes
+box(
+    40,
+    BY,
+    340,
+    BBH,
+    "Prompt context",
+    ["schema catalog: 9 tables, join traps", "glossary: 9 terms · 8 pitfalls", "7 worked examples"],
+    ico="doc",
+)
+store(40, SY, 340, SH, "Semantic layer", "semantic/ YAML · eval-validated")
+box(
+    420,
+    BY,
+    380,
+    BBH,
+    "Model gateway",
+    [
+        "call 1: question + context → SQL",
+        "call 2: question + rows → answer",
+        "budget fails closed · timeouts · failover",
+    ],
+    ico="brain",
+)
+pill(730, BY, "trace")
+store(420, SY, 380, SH, "OpenRouter", "gpt-5.6-luna → fallback mistral-small")
+box(
+    840,
+    BY,
+    340,
+    BBH,
     "SQL guard",
     [
         "model output never trusted",
@@ -244,218 +328,222 @@ box(
         "no writes · no risky functions",
     ],
     ico="shield",
-    num="4",
 )
+note(1010, 665, "rejected → back to the model with the reason")
+note(1010, 687, "(repair loop, at most 2 times)")
 box(
-    1665,
-    Y,
-    295,
-    BH,
-    "Answer to analyst",
-    ["SQL shown · auto chart", "plain-language summary", "clarifying question / refusal"],
-    ico="chat",
-)
-
-arrow([(240, 195), (283, 195)])
-arrow([(570, 195), (613, 195)])
-arrow([(900, 195), (963, 195)])
-label(932, 185, "MISS", size=13.5)
-arrow([(1265, 195), (1328, 195)])
-label(1297, 178, "draft", size=13)
-label(1297, 211, "SQL", size=13)
-# HIT path over the top
-arrow([(757, Y), (757, 100), (1812, 100), (1812, Y - 2)])
-label(
-    1285, 93, "HIT · single-flight: 100 identical questions → 1 model call · still audited", size=14
-)
-text(
-    757,
-    296,
-    "stored only if answered and its SQL passed the guard · 👎 evicts it",
-    size=13.5,
-    fill=MUTED,
-    anchor="middle",
-    italic=True,
-)
-text(
-    1490,
-    296,
-    "rejected → back to the model with the reason",
-    size=13.5,
-    fill=MUTED,
-    anchor="start",
-    italic=True,
-)
-
-# ===================================================== B. controlled execution
-panel(345, 345, "B", "CONTROLLED EXECUTION")
-BY, BBH = 430, 120
-box(
-    60,
+    1220,
     BY,
-    400,
-    BBH,
-    "Prompt context",
-    ["schema catalog (9 tables, join traps)", "glossary: 9 terms · 8 pitfalls · 7 examples"],
-    ico="doc",
-    num="5",
-)
-store(60, 590, 400, 62, "Semantic layer", "semantic/ YAML · eval-validated")
-box(
-    520,
-    BY,
-    430,
-    BBH,
-    "Model gateway",
-    ["budget check fails closed · max_tokens", "timeouts · retries · failover"],
-    ico="brain",
-    num="6",
-)
-store(520, 590, 430, 62, "OpenRouter", "gpt-5.6-luna → fallback mistral-small")
-box(
-    1265,
-    BY,
-    420,
+    340,
     BBH,
     "Safe executor",
-    ["read-only role · READ ONLY transaction", "EXPLAIN cost gate · timeout · 1,000 rows"],
+    [
+        "read-only role · READ ONLY transaction",
+        "EXPLAIN cost gate · statement timeout",
+        "returns at most 1,000 rows",
+    ],
     ico="shield",
-    num="7",
 )
-store(1265, 590, 420, 62, "Olist Postgres (read replica)", "role text2sql_reader · 9 tables")
+pill(1490, BY, "trace")
+store(1220, SY, 340, SH, "Olist Postgres (read replica)", "role text2sql_reader · 9 tables")
 box(
-    1715,
+    1600,
     BY,
-    245,
+    300,
     BBH,
     "Human in loop",
-    ["ambiguous → asks back", "👎 → evict + eval case"],
+    ["ambiguous → asks back", "out of scope → refuses", "👎 → evict + new eval case"],
     ico="person",
-    num="8",
     stroke="#a16207",
+    ico_color=AMBER,
 )
 
-# engine <-> context and model gateway
-arrow([(1085, 272), (1085, 408), (260, 408), (260, BY - 2)], both=True)
-arrow([(1085, 408), (735, 408), (735, BY - 2)])
-# guard -> executor, rows back to the engine
-arrow([(1475, 272), (1475, BY - 2)])
-label(1488, 418, "only validated SQL", size=13, anchor="start")
-arrow([(1265, 490), (1115, 490), (1115, 274)], width=2.5)
-label(1125, 480, "rows / errors", size=13, anchor="start")
-for cx in (260, 735, 1475):
-    arrow([(cx, 552), (cx, 588)], both=True, width=2.5)
+# engine -> prompt context (step 4)
+arrow([(1110, Y + BH + 2), (1110, L1), (210, L1), (210, BY - 2)])
+step(210, 445, "4")
+label(230, 450, "schema · glossary · examples", size=13.5, anchor="start", weight=500)
+# engine <-> model gateway: call 1 (step 5) and call 2 (step 9)
+arrow([(1150, Y + BH + 2), (1150, L2), (610, L2), (610, BY - 2)], both=True)
+step(632, 457, "5")
+label(651, 462, "draft SQL", size=13.5, anchor="start", weight=500)
+step(744, 457, "9")
+label(763, 462, "explain rows", size=13.5, anchor="start", weight=500)
+# engine -> guard (step 6), guard -> executor (step 7)
+arrow([(1190, Y + BH + 2), (1190, L3), (1010, L3), (1010, BY - 2)])
+step(1010, 466, "6")
+label(1030, 471, "validate", size=13.5, anchor="start", weight=500)
+arrow([(1180, 545), (1218, 545)])
+step(1199, 518, "7")
+# executor -> engine: rows back (step 8)
+arrow([(1390, BY - 2), (1390, Y + BH + 2)])
+step(1390, 432, "8")
+label(1410, 437, "rows back (error → repair)", size=13.5, anchor="start", weight=500)
+# stores
+for cx in (210, 610, 1390):
+    arrow([(cx, BY + BBH + 2), (cx, SY - 2)], both=True, width=2.5)
 # human loop (amber)
-arrow([(1200, 272), (1200, 375), (1837, 375), (1837, BY - 2)], color=AMBER)
-label(1825, 366, "CLARIFY / REFUSE", color=AMBER, size=14, weight=700, anchor="end")
+arrow([(1480, Y + BH + 2), (1480, L1), (1750, L1), (1750, BY - 2)], color=AMBER)
+label(1740, L1 - 9, "CLARIFY / REFUSE", color=AMBER, size=14, weight=700, anchor="end")
 
 # ================================================ C. state + data freshness
-panel(705, 180, "C", "STATE + DATA FRESHNESS")
-CY, CH = 765, 105
+panel(750, 185, "C", "STATE + DATA FRESHNESS")
+CY, CH = 810, 105
 box(
     40,
     CY,
-    360,
+    340,
     CH,
     "Redis",
-    ["cache · single-flight locks · rate counters", "rejection markers · LRU 128 MB"],
+    ["cache · single-flight locks", "rate counters · LRU 128 MB"],
     ico="db",
 )
 box(
-    430,
-    CY,
-    470,
-    CH,
-    "Audit DB (system of record)",
-    ["every question, SQL attempt, LLM call, 👎", "append-only · PII redacted · 90-day retention"],
-    ico="db",
-)
-box(930, CY, 305, CH, "Keys + spend ledger", ["hashed API keys", "shared $ budget = SUM"], ico="db")
-box(
-    1265,
-    CY,
     420,
+    CY,
+    380,
+    CH,
+    "Keys + spend ledger",
+    ["hashed API keys", "spend ledger · shared $ budget"],
+    ico="db",
+)
+box(
+    840,
+    CY,
+    340,
+    CH,
+    "Secrets + roles",
+    ["SecretStr · secret store", "4 least-privilege DB roles"],
+    ico="lock",
+)
+box(
+    1220,
+    CY,
+    340,
     CH,
     "Data loader",
-    ["Kaggle CSVs → validated load (admin)", "DATA_VERSION bump → new cache keys"],
+    ["Kaggle CSVs → validated load", "DATA_VERSION bump → new cache keys"],
     ico="load",
 )
 box(
-    1715,
+    1600,
     CY,
-    245,
+    360,
     CH,
-    "Secrets + roles",
-    ["SecretStr · secret store", "4 least-privilege roles"],
-    ico="lock",
+    "Audit DB (system of record)",
+    ["every question, SQL, LLM call, 👎", "append-only · PII redacted · 90 days"],
+    ico="db",
 )
-arrow([(1475, CY - 2), (1475, 654)], color=PURPLE, dashed=True)
-label(1488, 748, "load", color=PURPLE, size=13, anchor="start")
-arrow([(1000, 272), (1000, 724), (665, 724), (665, CY - 2)], color=PURPLE, dashed=True, width=2.5)
-label(
-    1012,
-    742,
-    "audit every request · append-only · fails open",
-    color=PURPLE,
-    size=13,
-    anchor="start",
-)
+arrow([(1390, CY - 2), (1390, SY + SH + 2)], color=PURPLE, dashed=True)
+label(1402, 790, "load", color=PURPLE, size=13, anchor="start")
+# every request is audited: from the answer down to the audit DB
+arrow([(1935, Y + BH), (1935, CY - 2)], color=PURPLE, dashed=True, width=2.5)
+label(1922, 790, "audit every request · fails open", color=PURPLE, size=13, anchor="end")
 
 # ================================================== D. production operations
-panel(900, 160, "D", "PRODUCTION OPERATIONS")
-DY, DH, DW = 960, 85, 460
+panel(950, 215, "D", "PRODUCTION OPERATIONS")
+DY, DH = 1010, 135
 box(
     40,
     DY,
-    DW,
-    DH,
-    "Observability",
-    ["Langfuse traces · Grafana · Prometheus · 14 alerts"],
-    ico="bars",
-)
-box(
-    520,
-    DY,
-    DW,
+    340,
     DH,
     "Evaluation",
-    ["165 golden questions (97.2%) · CI gate · 33 red-team"],
+    ["165 golden questions · 97.2%", "CI gate on every change", "33 red-team attack cases"],
     ico="check",
 )
 box(
-    1000,
+    420,
     DY,
-    DW,
-    DH,
-    "Reliability + scale",
-    ["DB pools · 100 threads · fail-open · 50 q/s tested"],
-    ico="gear",
-)
-box(
-    1480,
-    DY,
-    480,
+    380,
     DH,
     "Release + recovery",
-    ["Trivy scan · SBOM · SHA tags · rollback · retention job"],
+    [
+        "Trivy scan · SBOM · SHA-tagged images",
+        "rollback · 90-day retention job",
+        "actions pinned to commit SHAs",
+    ],
     ico="cycle",
 )
+box(
+    840,
+    DY,
+    340,
+    DH,
+    "Langfuse: traces",
+    [
+        "one trace per question (OTLP)",
+        "prompt · SQL · tokens · $ · latency",
+        "spans from every \u201ctrace\u201d tag",
+    ],
+    ico="route",
+    stroke=OBS_STROKE,
+    ico_color=GREEN,
+)
+box(
+    1220,
+    DY,
+    340,
+    DH,
+    "Prometheus: metrics",
+    ["scrapes API :9100 every 15 s", "requests · latency · cache hits", "DB pool saturation"],
+    ico="gauge",
+    stroke=OBS_STROKE,
+    ico_color=GREEN,
+)
+box(
+    1600,
+    DY,
+    360,
+    DH,
+    "Grafana: dashboards",
+    [
+        "reads audit DB + Prometheus",
+        "questions · errors · $ spend",
+        "14 alert rules → on-call webhook",
+    ],
+    ico="chart",
+    stroke=OBS_STROKE,
+    ico_color=GREEN,
+)
+arrow([(1780, CY + CH + 2), (1780, DY - 2)], color=GREEN)
+label(1792, 985, "SQL queries", color=GREEN, size=13, anchor="start")
+arrow([(1560, DY + 68), (1598, DY + 68)], color=GREEN)
+# spans into Langfuse, down the gaps between columns
+arrow([(802, 590), (820, 590), (820, 980), (900, 980), (900, DY - 2)], color=GREEN)
+label(830, 790, "LLM call spans", color=GREEN, size=13, anchor="start")
+arrow([(1218, 590), (1200, 590), (1200, 1040), (1182, 1040)], color=GREEN)
+label(1210, 790, "SQL spans", color=GREEN, size=13, anchor="start")
 
 # ------------------------------------------------------------------- legend
-LY = 1095
+LY = 1196
 arrow([(40, LY), (100, LY)])
-text(112, LY + 5, "request / response", size=15, fill=BODY)
-arrow([(300, LY), (360, LY)], color=AMBER)
-text(372, LY + 5, "human / safety path", size=15, fill=BODY)
-arrow([(570, LY), (630, LY)], color=PURPLE, dashed=True)
-text(642, LY + 5, "state / data", size=15, fill=BODY)
+text(112, LY + 5, "request / response", size=15)
+arrow([(290, LY), (350, LY)], color=AMBER)
+text(362, LY + 5, "human / safety path", size=15)
+arrow([(550, LY), (610, LY)], color=PURPLE, dashed=True)
+text(622, LY + 5, "state / data", size=15)
+arrow([(745, LY), (805, LY)], color=GREEN)
+text(817, LY + 5, "telemetry", size=15)
+pill(950, LY, "trace")
+text(985, LY + 5, "sends spans to Langfuse", size=15)
+pill(1215, LY, "metrics")
+text(1258, LY + 5, "scraped by Prometheus", size=15)
 text(
     1960,
     LY + 5,
-    "internal tool: ~5 questions/s at peak even at very large company scale · one instance ≈ 25/s",
+    "~5 questions/s at peak · one instance ≈ 25/s",
     size=15,
     fill=MUTED,
     anchor="end",
+)
+text(
+    40,
+    LY + 39,
+    "Route of one uncached question: 1 ask → 2 cache lookup → 3 miss → 4 build context → 5 LLM call 1 drafts SQL"
+    " → 6 guard checks it → 7 run read-only → 8 rows back → 9 LLM call 2 explains the rows → 10 answer",
+    size=15,
+    fill=TITLE,
+    weight=500,
 )
 
 add("</svg>")
