@@ -34,6 +34,7 @@ from querycraft.llm import (
     Usage,
     record_llm_calls,
 )
+from querycraft.output_filter import sanitize
 from querycraft.pools import Connector
 from querycraft.prompts import PromptBuilder
 from querycraft.redact import redact
@@ -44,6 +45,15 @@ if TYPE_CHECKING:
     from querycraft.pools import Pools
 
 log = logging.getLogger(__name__)
+
+
+def _shown(text: str | None, field: str) -> str | None:
+    """Model-written text the user will see, without links, images or HTML."""
+    clean, removed = sanitize(text)
+    if removed:
+        log.warning("removed links/markup from model output  field=%s", field)
+    return clean
+
 
 Status = Literal["answered", "clarify", "refused", "failed"]
 Stage = Literal["guard", "cost", "execute"]
@@ -316,7 +326,7 @@ class QueryEngine:
             )
             self._timing(result, "llm_explain", t)
             result.usage.add(usage)
-            result.answer = text
+            result.answer = _shown(text, "answer")
 
     def _execute(
         self, conn: psycopg.Connection[Any], sql: str, result: AskResult
@@ -370,10 +380,10 @@ class QueryEngine:
     def _finish_non_answer(draft: SqlDraft, result: AskResult) -> None:
         if draft.intent == "clarify":
             result.status = "clarify"
-            result.clarifying_question = draft.clarifying_question
+            result.clarifying_question = _shown(draft.clarifying_question, "clarifying_question")
         else:
             result.status = "refused"
-            result.answer = draft.clarifying_question or (
+            result.answer = _shown(draft.clarifying_question, "refusal") or (
                 "I can only answer read-only questions about the Olist dataset."
             )
 

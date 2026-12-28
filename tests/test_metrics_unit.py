@@ -132,3 +132,12 @@ def test_contact_point_reads_the_webhook_from_the_environment() -> None:
     receiver = doc["contactPoints"][0]["receivers"][0]
     assert receiver["settings"]["url"] == "$ALERT_WEBHOOK_URL"  # never a URL in git
     assert doc["policies"][0]["receiver"] == doc["contactPoints"][0]["name"]
+
+
+def test_alert_emails_come_from_the_environment() -> None:
+    doc = yaml.safe_load((RULES / "contact-points.yaml").read_text())
+    email = next(r for r in doc["contactPoints"][0]["receivers"] if r["type"] == "email")
+    assert email["settings"]["addresses"] == "$ALERT_EMAILS"  # no real address in git
+    compose = (ROOT / "observability" / "compose.yaml").read_text()
+    # Grafana refuses an email receiver with no address, so the variable needs a default
+    assert "ALERT_EMAILS: ${ALERT_EMAILS:-" in compose
