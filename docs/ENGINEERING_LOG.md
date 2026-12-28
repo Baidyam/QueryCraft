@@ -517,6 +517,14 @@ Everything that had only been tested against the temporary Postgres was re-run o
 - **Pitfall:** the check that no real address was committed first used `grep --include=*.py ...` in zsh, which expands `*.py` itself and aborted with "no matches found"; the check silently didn't run. Redone with `git grep` on the pushed commit: no match. Lesson: privacy checks run on what git actually has (`git grep <pattern> HEAD`), and a check that errors counts as failed, not passed.
 - **Verified by:** Grafana started with the new provisioning and its API lists both receivers (email with 4 addresses). A unit test checks the addresses come from the environment and that the default exists. Delivery needs SMTP credentials, which only the owner can add.
 
+### 55. Third baseline after the q041 fix: 97.6%, and q113 is the same label trap
+- **Why the run:** the q041 gold change (entry 53) changed the eval set fingerprint, so CI rejected the old results as stale. Paid 3-pass run on a new OpenRouter key (the old one was shared with another project and had been in a transcript; the new one is QueryCraft-only with a $5 key limit).
+- **Result:** run `9ed16671`, 165 questions x 3: **97.6%** (483/495), up from 97.2%. 158/165 pass every attempt (was 155), 5 flaky, 2 fail every attempt. $0.27. Easy 138/138, medium 177/177, hard 135/144, ambiguous 33/36. q041 passed all 3 attempts. The CI eval gate passes on the new fingerprints.
+- **q113 failed every attempt, but the answer was right.** The gold SQL labels the groups `voucher` / `no_voucher`; the model wrote `used_voucher` / `no_voucher` and added an order count. Average order values are identical (138.51 vs 109.87 BRL). Same label-column trap as entries 36 and 53. Not fixed here: changing a question changes the fingerprint and needs another paid run. **First fix for the next paid run:** q113's gold returns only the numbers. With it, this run would score 486/495 (98.2%).
+- **Real misses:** q155 ("How long does it take to respond to reviews?") still fails every attempt; flaky questions cluster on payment fan-out (67% of that tag), cohorts and review fan-out, as in entry 37.
+- **Pattern worth fixing in the scorer:** four questions so far failed only on a text label. An option is to stop requiring text label columns to match when the numeric columns already match row for row. Not done yet: it changes how every run is scored and needs its own review.
+- **Verified by:** re-ran q113's gold and all three predicted queries on the dev DB: same numbers, label differs. `querycraft eval-gate` against main's history passes.
+
 ---
 
 ## Template for new entries
