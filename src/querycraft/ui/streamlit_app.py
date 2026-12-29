@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import altair as alt
@@ -83,6 +84,13 @@ TOPICS = [
     ),
 ]
 
+STEP_LABELS = {  # the engine's progress events, as the user reads them
+    "drafting_sql": "Writing the SQL…",
+    "repairing_sql": "Fixing the SQL…",
+    "running_sql": "Running it on the database…",
+    "explaining": "Writing the answer…",
+    "waiting": "Someone just asked the same question; sharing their answer…",
+}
 FEEDBACK_TOAST = {
     "recorded": "Thanks, feedback recorded.",
     "evicted": "Thanks. That answer was removed from the cache; the next ask is generated fresh.",
@@ -468,15 +476,43 @@ def ask(ss: Any, question: str) -> None:
         return
     with st.chat_message("user", avatar="🧑‍💼"):
         st.markdown(md_escape(question))
-    with (
-        st.chat_message("assistant", avatar="✨"),
-        st.spinner("Writing SQL, checking it, running it…"),
-    ):
+    with st.chat_message("assistant", avatar="✨"):
         try:
-            data = _client(ss).ask(question, session_id=ss.session_id)
+            data = stream_answer(_client(ss).ask_stream(question, session_id=ss.session_id))
             ss.messages.append({"role": "assistant", "data": data})
         except ApiError as e:
             ss.messages.append({"role": "assistant", "error": str(e)})
+
+
+def stream_answer(events: Iterator[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Show an answer while it is produced; return the final response.
+
+    About 3 s of a 4 s answer is the model writing SQL, so the first thing
+    shown is progress; the table appears the moment the SQL has run (~3.1 s),
+    and the answer is typed in as the model writes it. The rerun afterwards
+    replaces all of this with the normal rendering of the final response."""
+    progress = st.status(STEP_LABELS["drafting_sql"], expanded=False)
+    answer_box, table_box = st.empty(), st.empty()
+    text = ""
+    for kind, data in events:
+        if kind == "status":
+            progress.update(label=STEP_LABELS.get(data.get("step", ""), "Working…"))
+        elif kind == "result":
+            columns, rows = data.get("columns") or [], data.get("rows") or []
+            if rows:
+                table_box.dataframe(
+                    pd.DataFrame(rows, columns=columns), hide_index=True, width="stretch"
+                )
+        elif kind == "answer_delta":
+            text += data.get("text", "")
+            answer_box.markdown(md_escape(text) + " ▌")
+        elif kind == "answer_restart":
+            text = ""
+            answer_box.empty()
+        elif kind == "done":
+            progress.update(label="Done", state="complete")
+            return data
+    raise ApiError("The answer stream ended early. Please try again.")
 
 
 # --------------------------------------------------------------------- main

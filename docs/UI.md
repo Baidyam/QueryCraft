@@ -32,6 +32,12 @@ visitors share the demo key.
   for the dataset (orders, customers, sellers, revenue, average review, period).
 * **Try a question:** example questions grouped by topic (Sales, Delivery,
   Customers, Reviews), one click to ask.
+* **Streaming:** while a question runs, a status line follows the engine
+  (writing the SQL, running it, writing the answer), the table appears as soon
+  as the SQL has run, and the answer types in as the model writes it. When the
+  final response arrives the message is redrawn normally. It uses
+  `/v1/ask/stream` and falls back to `/v1/ask` on an older API
+  ([LATENCY.md](LATENCY.md)).
 * **Chat:** each answer shows a status badge (answered, needs clarification,
   refused, could not answer, with icon and label, never color alone), latency,
   cost, cache flag and row count; the plain-language answer; the assumptions the

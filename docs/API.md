@@ -53,6 +53,39 @@ curl -s http://127.0.0.1:8000/v1/ask \
 Asking the same question again (case, spacing and trailing `?` ignored) returns
 `"cached": true`, `"cost_usd": 0.0` in under a millisecond, and is still audited.
 
+## Streaming
+
+`POST /v1/ask/stream` runs exactly the same flow as `/v1/ask` (limits, cache,
+single-flight, audit) and sends it as `text/event-stream`. Most of a question's
+~4 s is the model writing SQL; streaming shows progress at once, the table at
+~3.1 s and the answer as it is written. Why and how: [LATENCY.md](LATENCY.md).
+
+```text
+event: status        data: {"step": "drafting_sql"}      also repairing_sql, running_sql, explaining, waiting
+event: result        data: {"sql", "columns", "rows", "row_count", "truncated", "assumptions"}
+event: answer_delta  data: {"text": "Revenue in 2017 was "}   already passed through the output filter
+event: answer_restart data: {}                           the provider failed over mid-answer: clear the text
+event: done          data: { ...the complete /v1/ask response... }   the answer to keep
+event: error         data: {"status_code": 502, "detail": "..."}     what /v1/ask would have returned
+```
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/v1/ask/stream \
+  -H "Authorization: Bearer $QUERYCRAFT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"question": "How many orders were delivered late?"}'
+```
+
+* Authentication, validation, the rate limit and the daily budget are checked
+  **before** the stream opens: those failures are ordinary 401/422/429/503 responses.
+* A cache hit is a single `done` event.
+* If the client disconnects, the question still finishes in the background:
+  it is already paid for, and finishing keeps its audit row and cache entry.
+* Stream workers have their own cap (`API_THREADS`); past it the API answers
+  503 with `Retry-After: 2`.
+* `X-Accel-Buffering: no` and a `: keepalive` comment every 15 s keep proxies
+  from buffering or closing the stream.
+* The built-in web UI at `/` still uses `/v1/ask`; the Streamlit UI streams.
+
 ## Web UI
 
 `http://127.0.0.1:8000/` serves a small web app from the same process: ask box,
@@ -76,6 +109,7 @@ assumptions the model made, thumbs up/down, and this session's questions.
 | Method | Path | Auth | What it does |
 |---|---|---|---|
 | POST | `/v1/ask` | key | `{"question", "session_id"?, "explain"?}` → answer, SQL, rows, query id. Header `X-Query-Id`. |
+| POST | `/v1/ask/stream` | key | same body; the answer as server-sent events: progress, the table as soon as the SQL has run, the answer text as it is written, then the full `/v1/ask` response. See [Streaming](#streaming). |
 | POST | `/v1/feedback` | key | `{"query_id", "rating": 1 or -1, "note"?}` on one of **your own** questions → 201 `{"status": "recorded", "cache_evicted": bool}` (a thumbs-down removes the answer from the cache, see [Answer cache](#answer-cache)) |
 | GET | `/v1/queries/{id}` | key | one of **your own** past questions from the audit trail (others' are 404, not 403: no id probing) |
 | GET | `/healthz` | none | the process is up (for liveness probes); reports `version` and the `git_sha` it was built from, which the deploy pipeline waits for |
