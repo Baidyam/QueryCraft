@@ -47,6 +47,21 @@ class ScriptedGenerator:
     ) -> tuple[str, Usage]:
         return self.answer, Usage(calls=1)
 
+    def explain_stream(
+        self,
+        question: str,
+        sql: str,
+        columns: list[str],
+        rows: list[tuple[Any, ...]],
+        truncated: bool,
+        on_delta: Any,
+        on_restart: Any,
+    ) -> tuple[str, Usage]:
+        """The scripted answer, a few characters at a time."""
+        for i in range(0, len(self.answer), 4):
+            on_delta(self.answer[i : i + 4])
+        return self.answer, Usage(calls=1)
+
 
 def response(
     finish_reason: str = "stop",
@@ -68,6 +83,43 @@ def response(
             prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
         ),
     )
+
+
+def stream(
+    pieces: list[str],
+    *,
+    usage: bool = True,
+    fail_with: Exception | None = None,
+    prompt_tokens: int = 3000,
+    completion_tokens: int = 50,
+) -> Any:
+    """A streamed chat.completions response: one chunk per piece, then a final
+    chunk carrying usage (OpenAI's include_usage), or an error part-way."""
+
+    def chunks() -> Any:
+        for piece in pieces:
+            delta = SimpleNamespace(content=piece)
+            yield SimpleNamespace(
+                model=None,
+                usage=None,
+                choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)],
+            )
+        if fail_with is not None:
+            raise fail_with
+        last = SimpleNamespace(index=0, delta=SimpleNamespace(content=None), finish_reason="stop")
+        yield SimpleNamespace(model=None, usage=None, choices=[last])
+        if usage:
+            yield SimpleNamespace(
+                model=None,
+                choices=[],
+                usage=SimpleNamespace(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                ),
+            )
+
+    return chunks()
 
 
 class FakeOpenAI:

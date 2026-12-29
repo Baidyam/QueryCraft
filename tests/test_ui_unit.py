@@ -138,7 +138,18 @@ def test_app_renders_and_answers_with_a_mocked_api(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setenv("QUERYCRAFT_API_KEY", "qc_demo")
     monkeypatch.setattr(QueryCraftClient, "health", lambda self: {"status": "ready"})
-    monkeypatch.setattr(QueryCraftClient, "ask", lambda self, q, session_id=None: ANSWER)
+
+    def ask_stream(self: Any, q: str, session_id: str | None = None) -> Any:
+        yield "status", {"step": "drafting_sql"}
+        yield "status", {"step": "running_sql"}
+        yield "result", {k: ANSWER[k] for k in ("sql", "columns", "rows")}
+        yield "status", {"step": "explaining"}
+        yield "answer_delta", {"text": "Partial "}
+        yield "answer_restart", {}  # the provider failed over mid-answer
+        yield "answer_delta", {"text": ANSWER["answer"]}
+        yield "done", ANSWER
+
+    monkeypatch.setattr(QueryCraftClient, "ask_stream", ask_stream)
 
     at = AppTest.from_file(str(APP), default_timeout=30).run()
     assert not at.exception
@@ -151,6 +162,7 @@ def test_app_renders_and_answers_with_a_mocked_api(monkeypatch: pytest.MonkeyPat
     assert "![x](https" not in texts  # the injected image link was escaped
     assert len(at.tabs) == 3  # chart, table, SQL
     assert at.session_state["messages"][-1]["data"]["query_id"] == ANSWER["query_id"]
+    assert "Partial" not in texts  # the rerun shows the final answer, not the stream
 
 
 def test_feedback_reports_cache_eviction() -> None:

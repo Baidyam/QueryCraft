@@ -5,6 +5,9 @@ per-user daily budget and an answer cache.
 
 Endpoints:
     POST /v1/ask            question -> answer, SQL, result rows, query id
+    POST /v1/ask/stream     the same, as server-sent events: progress, then the
+                            table as soon as the SQL has run, then the answer
+                            text as it is written, then the full response
     POST /v1/feedback       thumbs up/down on one of your own answers
     GET  /v1/queries/{id}   one of your own past questions, from the audit trail
     GET  /healthz           process is up (no dependencies checked)
@@ -22,10 +25,13 @@ Cache behaviour (details in querycraft.api.cache and docs/API.md):
 
 from __future__ import annotations
 
+import json
 import logging
+import queue
+import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -34,7 +40,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -56,7 +62,7 @@ from querycraft.api.limits import MemoryRateLimiter, RateLimiter, RedisRateLimit
 from querycraft.apikeys import ApiKey, KeyStore
 from querycraft.audit import RequestContext
 from querycraft.config import Settings
-from querycraft.pipeline import AskResult, QueryEngine
+from querycraft.pipeline import AskResult, EventSink, QueryEngine
 from querycraft.pools import Connector, Pools
 from querycraft.runinfo import git_sha
 
@@ -290,6 +296,9 @@ CACHED_FIELDS = {
     "assumptions",
 }
 POLL_SECONDS = 0.2  # how often a single-flight waiter checks for the leader's answer
+KEEPALIVE_SECONDS = 15.0  # an SSE comment this often keeps proxies from closing a quiet stream
+# Events after which the user has something to read (the time-to-content metric).
+CONTENT_EVENTS = frozenset({"result", "answer_delta", "done"})
 
 _FAILED = object()
 
@@ -335,6 +344,15 @@ def authenticate(
 AuthKey = Annotated[ApiKey, Depends(authenticate)]
 
 
+def _valid_question(svc: Services, raw: str) -> str:
+    question = raw.strip()
+    if not question or len(question) > svc.settings.api_max_question_chars:
+        raise HTTPException(
+            422, f"question must be 1 to {svc.settings.api_max_question_chars} characters"
+        )
+    return question
+
+
 def _enforce_limits(svc: Services, key: ApiKey) -> None:
     try:
         allowed, reset = svc.limiter.hit(key.id, key.rate_per_minute)
@@ -367,9 +385,10 @@ def _answer(
     ctx: RequestContext,
     response: Response,
     key: ApiKey,
+    on_event: EventSink | None = None,
 ) -> AskResponse:
     """Run the engine (LLM + database) and map provider failures to status codes."""
-    result = svc.engine.ask(question, explain=explain, ctx=ctx)
+    result = svc.engine.ask(question, explain=explain, ctx=ctx, on_event=on_event)
     metrics.ASK_OUTCOMES.labels(result.status, "llm").inc()
     metrics.LLM_COST.inc(max(result.usage.cost_usd, 0.0))
     if result.error_kind == "db":
@@ -433,6 +452,109 @@ def _evict(cache: AnswerCache, ttl: int, query_id: str) -> bool:
     return evicted
 
 
+def _serve(
+    svc: Services,
+    question: str,
+    explain: bool,
+    ctx: RequestContext,
+    response: Response,
+    key: ApiKey,
+    on_event: EventSink | None = None,
+) -> AskResponse:
+    """The whole /v1/ask flow after validation and limits: cache, single-flight,
+    the engine, and storing the answer. Shared by /v1/ask and /v1/ask/stream;
+    `on_event` receives the engine's progress events (streaming only)."""
+    t0 = time.perf_counter()
+
+    def emit(kind: str, data: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(kind, data)
+
+    cache, settings = svc.cache, svc.settings
+    if cache is None:
+        return _answer(svc, question, explain, ctx, response, key, on_event)
+
+    info = svc.engine.info
+    ck = cache_key(
+        question,
+        prompt_hash=info.prompt_hash,
+        glossary_hash=info.glossary_hash,
+        model=info.primary_model,
+        data=settings.data_version,
+    )
+
+    def serve_hit(hit: dict[str, Any], waited_ms: float | None = None) -> AskResponse:
+        result = _from_cache(question, hit)
+        result.timings_ms = {"total": round((time.perf_counter() - t0) * 1000, 1)}
+        if waited_ms is not None:  # answered by another request's LLM call
+            result.timings_ms["singleflight_wait"] = round(waited_ms, 1)
+        svc.engine.record_external(result, ctx, cache_hit=True)
+        source = "cache" if waited_ms is None else "coalesced"
+        metrics.ASK_OUTCOMES.labels(result.status, source).inc()
+        metrics.CACHE_EVENTS.labels("hit" if waited_ms is None else "coalesced").inc()
+        _remember_served(cache, settings.api_cache_ttl_seconds, result.query_id, ck, hit)
+        response.headers["X-Query-Id"] = str(result.query_id)
+        log.info(
+            "api ask",
+            extra={
+                "query_id": str(result.query_id),
+                "user": key.user_id,
+                "cached": True,
+                "coalesced": waited_ms is not None,
+            },
+        )
+        return to_response(result, cached=True)
+
+    hit = _cache_op("read", lambda: cache.get(ck))
+    if hit not in (None, _FAILED):
+        return serve_hit(hit)
+    metrics.CACHE_EVENTS.labels("miss").inc()
+
+    # Single-flight: one request per question computes; identical ones wait.
+    token: str | None = None
+    lk = lock_key(ck)
+    wait = settings.api_singleflight_wait_seconds
+    if wait > 0 and hit is not _FAILED:
+        started = time.monotonic()
+        told_waiting = False
+        while True:
+            got = _cache_op(
+                "lock", lambda: cache.acquire(lk, settings.api_singleflight_lock_seconds)
+            )
+            if got is _FAILED:
+                break  # fail open: compute without the lock
+            if got is not None:
+                token = got
+                break
+            if time.monotonic() - started >= wait:
+                log.warning("single-flight wait timed out", extra={"user": key.user_id})
+                metrics.CACHE_EVENTS.labels("wait_timeout").inc()
+                break
+            if not told_waiting:
+                told_waiting = True
+                emit("status", {"step": "waiting"})
+            time.sleep(POLL_SECONDS)
+            waiting = _cache_op("read", lambda: cache.get(ck))
+            if waiting not in (None, _FAILED):
+                return serve_hit(waiting, waited_ms=(time.monotonic() - started) * 1000)
+
+    try:
+        if token is not None:
+            # The previous holder may have finished between our first read
+            # and taking the lock: check once more before paying for the LLM.
+            again = _cache_op("read", lambda: cache.get(ck))
+            if again not in (None, _FAILED):
+                return serve_hit(again)
+        out = _answer(svc, question, explain, ctx, response, key, on_event)
+        if out.status in CACHEABLE:
+            _store(cache, settings.api_cache_ttl_seconds, ck, out)
+        return out
+    finally:
+        if token is not None:
+            held = token
+            _cache_op("unlock", lambda: cache.release(lk, held))
+
+
 # ---------------------------------------------------------------------- app
 
 
@@ -450,6 +572,9 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
 
         anyio.to_thread.current_default_thread_limiter().total_tokens = svc.settings.api_threads
         metrics.POOLS.pools = svc.pools
+        # Each streamed answer runs in its own thread, outside the request
+        # thread pool, so they get their own cap of the same size.
+        app.state.stream_slots = threading.BoundedSemaphore(svc.settings.api_threads)
         stop_metrics = (
             metrics.serve(svc.settings.metrics_port) if svc.settings.metrics_port else None
         )
@@ -522,94 +647,87 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     @app.post("/v1/ask")
     def ask(body: AskRequest, request: Request, response: Response, key: AuthKey) -> AskResponse:
         svc = _services(request)
-        question = body.question.strip()
-        if not question or len(question) > svc.settings.api_max_question_chars:
-            raise HTTPException(
-                422, f"question must be 1 to {svc.settings.api_max_question_chars} characters"
-            )
+        question = _valid_question(svc, body.question)
         _enforce_limits(svc, key)
         ctx = RequestContext(source="api", user_id=key.user_id, session_id=body.session_id)
         t0 = time.perf_counter()
+        out = _serve(svc, question, body.explain, ctx, response, key)
+        metrics.TIME_TO_CONTENT.labels("ask").observe(time.perf_counter() - t0)
+        return out
 
-        cache, settings = svc.cache, svc.settings
-        if cache is None:
-            return _answer(svc, question, body.explain, ctx, response, key)
+    @app.post("/v1/ask/stream", response_class=StreamingResponse)
+    def ask_stream(body: AskRequest, request: Request, key: AuthKey) -> StreamingResponse:
+        """Same flow as /v1/ask, sent as server-sent events (docs/API.md):
 
-        info = svc.engine.info
-        ck = cache_key(
-            question,
-            prompt_hash=info.prompt_hash,
-            glossary_hash=info.glossary_hash,
-            model=info.primary_model,
-            data=settings.data_version,
-        )
+            status         {"step": "drafting_sql" | "repairing_sql" | "running_sql"
+                                    | "explaining" | "waiting"}
+            result         {"sql", "columns", "rows", "row_count", "truncated", "assumptions"}
+            answer_delta   {"text"}   more of the answer, already passed through the output filter
+            answer_restart {}         the provider failed over mid-answer: clear the text so far
+            done           the complete /v1/ask response body (the answer to keep)
+            error          {"status_code", "detail"}  what /v1/ask would have returned as an error
 
-        def serve_hit(hit: dict[str, Any], waited_ms: float | None = None) -> AskResponse:
-            result = _from_cache(question, hit)
-            result.timings_ms = {"total": round((time.perf_counter() - t0) * 1000, 1)}
-            if waited_ms is not None:  # answered by another request's LLM call
-                result.timings_ms["singleflight_wait"] = round(waited_ms, 1)
-            svc.engine.record_external(result, ctx, cache_hit=True)
-            source = "cache" if waited_ms is None else "coalesced"
-            metrics.ASK_OUTCOMES.labels(result.status, source).inc()
-            metrics.CACHE_EVENTS.labels("hit" if waited_ms is None else "coalesced").inc()
-            _remember_served(cache, settings.api_cache_ttl_seconds, result.query_id, ck, hit)
-            response.headers["X-Query-Id"] = str(result.query_id)
-            log.info(
-                "api ask",
-                extra={
-                    "query_id": str(result.query_id),
-                    "user": key.user_id,
-                    "cached": True,
-                    "coalesced": waited_ms is not None,
-                },
-            )
-            return to_response(result, cached=True)
+        Authentication, validation and the rate/budget limits run before the
+        stream opens, so their failures are ordinary HTTP 401/422/429/503s."""
+        svc = _services(request)
+        question = _valid_question(svc, body.question)
+        _enforce_limits(svc, key)
+        slots: threading.BoundedSemaphore = request.app.state.stream_slots
+        if not slots.acquire(blocking=False):
+            raise HTTPException(503, "too many answers streaming; try again", {"Retry-After": "2"})
+        ctx = RequestContext(source="api", user_id=key.user_id, session_id=body.session_id)
+        t0 = time.perf_counter()
+        events: queue.Queue[tuple[str, Any] | None] = queue.Queue()
 
-        hit = _cache_op("read", lambda: cache.get(ck))
-        if hit not in (None, _FAILED):
-            return serve_hit(hit)
-        metrics.CACHE_EVENTS.labels("miss").inc()
-
-        # Single-flight: one request per question computes; identical ones wait.
-        token: str | None = None
-        lk = lock_key(ck)
-        wait = settings.api_singleflight_wait_seconds
-        if wait > 0 and hit is not _FAILED:
-            started = time.monotonic()
-            while True:
-                got = _cache_op(
-                    "lock", lambda: cache.acquire(lk, settings.api_singleflight_lock_seconds)
+        def work() -> None:
+            # Runs to the end even if the client goes away: the question is
+            # paid for by then, and the audit row and cache entry are written
+            # here. Its remaining events go nowhere.
+            try:
+                out = _serve(
+                    svc,
+                    question,
+                    body.explain,
+                    ctx,
+                    Response(),
+                    key,
+                    on_event=lambda k, d: events.put((k, d)),
                 )
-                if got is _FAILED:
-                    break  # fail open: compute without the lock
-                if got is not None:
-                    token = got
-                    break
-                if time.monotonic() - started >= wait:
-                    log.warning("single-flight wait timed out", extra={"user": key.user_id})
-                    metrics.CACHE_EVENTS.labels("wait_timeout").inc()
-                    break
-                time.sleep(POLL_SECONDS)
-                waiting = _cache_op("read", lambda: cache.get(ck))
-                if waiting not in (None, _FAILED):
-                    return serve_hit(waiting, waited_ms=(time.monotonic() - started) * 1000)
+                events.put(("done", out.model_dump()))
+            except HTTPException as e:
+                events.put(("error", {"status_code": e.status_code, "detail": e.detail}))
+            except Exception as e:
+                log.error("stream failed", extra={"error": f"{type(e).__name__}: {e}"})
+                events.put(("error", {"status_code": 500, "detail": "internal error"}))
+            finally:
+                slots.release()
+                events.put(None)
 
-        try:
-            if token is not None:
-                # The previous holder may have finished between our first read
-                # and taking the lock: check once more before paying for the LLM.
-                again = _cache_op("read", lambda: cache.get(ck))
-                if again not in (None, _FAILED):
-                    return serve_hit(again)
-            out = _answer(svc, question, body.explain, ctx, response, key)
-            if out.status in CACHEABLE:
-                _store(cache, settings.api_cache_ttl_seconds, ck, out)
-            return out
-        finally:
-            if token is not None:
-                held = token
-                _cache_op("unlock", lambda: cache.release(lk, held))
+        threading.Thread(target=work, name="ask-stream", daemon=True).start()
+
+        def frames() -> Iterator[str]:
+            measured = False
+            while True:
+                try:
+                    item = events.get(timeout=KEEPALIVE_SECONDS)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    return
+                kind, data = item
+                if not measured and kind in CONTENT_EVENTS:
+                    measured = True
+                    metrics.TIME_TO_CONTENT.labels("stream").observe(time.perf_counter() - t0)
+                yield f"event: {kind}\ndata: {json.dumps(data, default=_json_value)}\n\n"
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            # no-store comes from the /v1/ middleware; this stops nginx-style
+            # proxies from buffering the events into one late burst.
+            headers={"X-Accel-Buffering": "no"},
+        )
 
     def _own_query(svc: Services, query_id: uuid.UUID, key: ApiKey) -> dict[str, Any]:
         q = svc.queries.get(str(query_id))

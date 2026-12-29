@@ -251,9 +251,19 @@ code, and the UI cannot edit them.
 
 Each alert has a runbook annotation that says what to check first. Firing alerts
 show under *Alerting → Alert rules*. Notifications go to the provisioned contact
-point `querycraft-oncall` (`provisioning/alerting/contact-points.yaml`): a
-webhook to `ALERT_WEBHOOK_URL`, grouped by alert, repeated every 4 h while
-firing. Unset, alerts still fire in Grafana and failed deliveries are logged.
+point `querycraft-oncall` (`provisioning/alerting/contact-points.yaml`),
+grouped by alert, repeated every 4 h while firing. It has two receivers, and
+every alert goes to both:
+
+* **webhook** to `ALERT_WEBHOOK_URL` (an incident tool, a chat bridge);
+* **email** to `ALERT_EMAILS`, addresses separated by `;`, sent as one email.
+  Grafana sends mail through an SMTP server: set `SMTP_ENABLED=true`,
+  `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_FROM` in `.env` (for
+  Gmail, an app password, not the account password). Real addresses live
+  only in `.env`; git has the variable names.
+
+Unconfigured, alerts still fire in Grafana and failed deliveries are logged.
+To test delivery: *Alerting → Contact points → querycraft-oncall → Test*.
 
 **Tested in CI:** every dashboard and alert query runs against a freshly
 migrated audit database as `grafana_reader`, so a broken panel query fails the
@@ -284,6 +294,7 @@ standard one did a reverse DNS lookup at startup that took 35 s here
 | `querycraft_ask_total` | status, source (llm, cache, coalesced) | answer outcomes, cache share |
 | `querycraft_cache_events_total` | event (hit, miss, coalesced, stored, evicted, …) | cache health, single-flight |
 | `querycraft_llm_cost_usd_total` | | spend rate |
+| `querycraft_time_to_content_seconds` | endpoint (ask, stream) | time until the user has something to read: the whole answer on `/v1/ask`, the first table or text on `/v1/ask/stream` ([LATENCY.md](LATENCY.md)) |
 | `querycraft_dependency_errors_total` | dependency (redis, audit_db, reader_db) | failing-open events that users don't see |
 | `querycraft_db_pool_size`, `_available`, `_requests_waiting` | pool (reader, app) | saturation |
 
@@ -308,7 +319,7 @@ handles about 25 uncached questions/s with p95 under 3 s (simulated LLM), and
 real-model p95 is 9.5 s, so 30 s means something is wrong, not just busy.
 Unit tests check that metrics are not served on the public port, that labels
 use route templates, that every alert rule only uses metrics the API exports,
-and that the contact point reads its URL from the environment.
+and that the contact point reads its URL and email addresses from the environment.
 
 ## 8. What a larger deployment would add
 

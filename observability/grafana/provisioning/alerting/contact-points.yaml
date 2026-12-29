@@ -1,8 +1,11 @@
-# Where alerts go. One setting turns notifications on: ALERT_WEBHOOK_URL in
-# .env (any service that accepts a JSON webhook: an incident tool, a chat
-# bridge, your own endpoint). Unset, it points at a dead local address:
-# alerts still fire and show in Grafana, and failed deliveries are logged.
-# For Slack, Discord, email or PagerDuty, change `type` and its settings:
+# Where alerts go: every alert goes to both receivers of querycraft-oncall.
+# * webhook: ALERT_WEBHOOK_URL in .env (any service that accepts a JSON
+#   webhook: an incident tool, a chat bridge, your own endpoint). Unset, it
+#   points at a dead local address.
+# * email: ALERT_EMAILS in .env, addresses separated by ";". Needs an SMTP
+#   server (SMTP_* in .env, see .env.example).
+# Unconfigured, alerts still fire and show in Grafana, and failed deliveries
+# are logged. For Slack, Discord or PagerDuty, add a receiver:
 # https://grafana.com/docs/grafana/latest/alerting/set-up/provision-alerting-resources/file-provisioning/
 apiVersion: 1
 contactPoints:
@@ -15,6 +18,12 @@ contactPoints:
         settings:
           url: $ALERT_WEBHOOK_URL
           httpMethod: POST
+      - uid: qc-email
+        type: email
+        disableResolveMessage: false
+        settings:
+          addresses: $ALERT_EMAILS
+          singleEmail: true          # one email to everyone, not one each
 
 policies:
   - orgId: 1

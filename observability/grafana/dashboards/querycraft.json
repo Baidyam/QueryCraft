@@ -470,8 +470,8 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Latency p50 / p95 (s)",
-      "description": "",
+      "title": "Latency p50 / p95, and when the table was ready (s)",
+      "description": "p50/p95: the whole answer. 'table ready p50': when the SQL result existed (timings.result_ready); with streaming that is when users see the data. The gap is the wait streaming removes. See docs/LATENCY.md.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "querycraft-audit"
@@ -492,7 +492,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval), percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95 FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source) GROUP BY 1 ORDER BY 1"
+          "rawSql": "SELECT $__timeGroupAlias(created_at, $__interval), percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) / 1000 AS p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY (timings->>'result_ready')::float) / 1000 AS \"table ready p50\" FROM audit.queries WHERE $__timeFilter(created_at) AND source IN ($source) GROUP BY 1 ORDER BY 1"
         }
       ],
       "fieldConfig": {

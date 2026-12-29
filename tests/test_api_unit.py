@@ -78,14 +78,23 @@ class FakeEngine:
         )
     )
 
-    def ask(self, question: str, *, explain: bool = True, ctx: Any = None) -> AskResult:
+    def ask(
+        self, question: str, *, explain: bool = True, ctx: Any = None, on_event: Any = None
+    ) -> AskResult:
+        emit = on_event or (lambda kind, data: None)
         self.asked.append(ctx)
+        emit("status", {"step": "drafting_sql"})
         time.sleep(self.delay)
         r = AskResult(question=question, status=self.status)  # type: ignore[arg-type]
         r.error_kind = self.error_kind
         if self.status == "answered":
             r.answer, r.sql = "42 orders.", self.sql
             r.columns, r.rows = ["n"], [(Decimal("42.5"), date(2017, 1, 1))]
+            emit("status", {"step": "running_sql"})
+            emit("result", {"sql": r.sql, "columns": r.columns, "rows": r.rows})
+            emit("status", {"step": "explaining"})
+            for piece in ("42 ", "orders."):
+                emit("answer_delta", {"text": piece})
         r.usage.cost_usd = 0.001
         r.timings_ms["total"] = 12.0
         return r

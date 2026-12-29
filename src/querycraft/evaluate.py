@@ -15,7 +15,8 @@ Every run is kept, never overwritten:
 Scoring. An attempt passes when its result matches the gold SQL's result
 (lenient execution match: same row count; every gold column equals some result
 column, ignoring row order and extra columns; numbers within rounding
-tolerance), or, for questions without gold SQL, when the engine did what
+tolerance; a text label column may use other names if it groups the rows the
+same way, see _renamed_labels), or, for questions without gold SQL, when the engine did what
 `expected_behavior` says (asked a clarifying question, or refused).
 
 Repeats. LLM output varies between runs, so one run can be lucky or unlucky.
@@ -70,17 +71,84 @@ def _sort_key(v: Any) -> tuple[bool, str, Any]:
     return (v is None, type(v).__name__, v if v is not None else 0)
 
 
+def _is_text(values: list[Any]) -> bool:
+    """A label column: strings (dates and numbers never count), not all empty."""
+    return any(isinstance(v, str) for v in values) and all(
+        v is None or isinstance(v, str) for v in values
+    )
+
+
 def results_match(
     gold_rows: list[tuple[Any, ...]], rows: list[tuple[Any, ...]], n_gold: int, n_pred: int
 ) -> bool:
     if len(gold_rows) != len(rows):
         return False
     pred = [sorted((_norm(r[i]) for r in rows), key=_sort_key) for i in range(n_pred)]
+    matched: dict[int, int] = {}  # gold column -> first predicted column with the same values
+    unmatched: list[int] = []
     for j in range(n_gold):
         gold = sorted((_norm(r[j]) for r in gold_rows), key=_sort_key)
-        if not any(all(_same(x, y) for x, y in zip(gold, p, strict=True)) for p in pred):
+        hit = next(
+            (
+                i
+                for i, p in enumerate(pred)
+                if all(_same(x, y) for x, y in zip(gold, p, strict=True))
+            ),
+            None,
+        )
+        if hit is None:
+            unmatched.append(j)
+        else:
+            matched[j] = hit
+    return not unmatched or _renamed_labels(gold_rows, rows, matched, unmatched, n_pred)
+
+
+def _renamed_labels(
+    gold_rows: list[tuple[Any, ...]],
+    rows: list[tuple[Any, ...]],
+    matched: dict[int, int],
+    unmatched: list[int],
+    n_pred: int,
+) -> bool:
+    """Accept gold text columns that differ only in naming: same groups, other labels.
+
+    Example: gold `('voucher', 109.87)`, prediction `('used_voucher', 3745, 109.87)`.
+    Every condition must hold, otherwise the attempt fails as before:
+    * only text columns are unmatched (numbers and dates must match exactly);
+    * the matched non-text columns identify each row uniquely, so gold and
+      predicted rows can be paired up;
+    * for each unmatched gold column, some predicted text column renames it
+      one-to-one: each gold label always pairs with the same predicted label,
+      and no two gold labels share one;
+    * a gold label that also appears in the prediction pairs with itself, so
+      swapped labels (gold 'voucher' on the other group's row) still fail.
+    """
+    if not all(_is_text([r[j] for r in gold_rows]) for j in unmatched):
+        return False
+    keys = [j for j in matched if not _is_text([r[j] for r in gold_rows])]
+    if not keys:
+        return False
+    gold_keys = [tuple(_norm(r[j]) for j in keys) for r in gold_rows]
+    pred_keys = [tuple(_norm(r[matched[j]]) for j in keys) for r in rows]
+    if len(set(gold_keys)) != len(gold_keys) or sorted(map(repr, gold_keys)) != sorted(
+        map(repr, pred_keys)
+    ):
+        return False  # rows can't be paired exactly: don't guess
+    pred_row = dict(zip(pred_keys, rows, strict=True))
+    paired = [(g, pred_row[k]) for g, k in zip(gold_rows, gold_keys, strict=True)]
+    text_cols = [i for i in range(n_pred) if _is_text([r[i] for r in rows])]
+    return all(any(_renames(paired, j, i) for i in text_cols) for j in unmatched)
+
+
+def _renames(paired: list[tuple[tuple[Any, ...], tuple[Any, ...]]], j: int, i: int) -> bool:
+    mapping: dict[Any, Any] = {}
+    for g, p in paired:
+        if mapping.setdefault(g[j], p[i]) != p[i]:
             return False
-    return True
+    targets = set(mapping.values())
+    if len(targets) != len(mapping):
+        return False
+    return all(mapping[v] == v for v in mapping if v in targets)
 
 
 def score_attempt(q: dict[str, Any], status: str, gold: QueryResult | None, result: Any) -> bool:

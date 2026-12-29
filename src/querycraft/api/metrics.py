@@ -58,6 +58,14 @@ CACHE_EVENTS = Counter(
     ["event"],  # hit | miss | coalesced | stored | evicted | rejected_not_stored | wait_timeout
 )
 LLM_COST = Counter("querycraft_llm_cost_usd_total", "LLM spend of answered questions, USD.")
+TIME_TO_CONTENT = Histogram(
+    "querycraft_time_to_content_seconds",
+    "Time from the request until the user has something to read: the whole "
+    "answer on /v1/ask; the first table, answer text or final response on "
+    "/v1/ask/stream.",
+    ["endpoint"],  # ask | stream
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 7.5, 10, 20, 40),
+)
 DEPENDENCY_ERRORS = Counter(
     "querycraft_dependency_errors_total",
     "Failed calls to a dependency that the service tolerated or reported.",
@@ -72,6 +80,7 @@ EXPORTED = {
     "querycraft_cache_events_total",
     "querycraft_llm_cost_usd_total",
     "querycraft_dependency_errors_total",
+    "querycraft_time_to_content_seconds",
     "querycraft_db_pool_size",
     "querycraft_db_pool_available",
     "querycraft_db_pool_requests_waiting",

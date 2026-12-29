@@ -112,5 +112,5 @@ retention window are still stored, or the last run failed
 - [ ] TLS terminated by the platform; the API is never exposed without it.
 - [ ] `METRICS_PORT` reachable only from Prometheus (private network), never public.
 - [ ] Backups and point-in-time recovery on the managed Postgres.
-- [ ] Grafana contact point set (`ALERT_WEBHOOK_URL`) and one alert tested end to end.
+- [ ] Grafana contact point set (`ALERT_WEBHOOK_URL` and/or `ALERT_EMAILS` with `SMTP_*`) and one alert tested end to end.
 - [ ] Retention job scheduled and its first run visible in `audit.maintenance_runs`.
