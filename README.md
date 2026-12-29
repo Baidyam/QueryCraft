@@ -18,6 +18,7 @@ safety controls so model-generated SQL can never damage or overload the database
 - [Streamlit UI](docs/UI.md): design, automatic charts, security, running it
 - [Observability](docs/OBSERVABILITY.md): audit trail, debugging, traces (Langfuse), eval run history, Grafana dashboards, Prometheus metrics and alerts, retention
 - [Load test](docs/LOADTEST.md): how much one instance handles, what limited it, what was fixed
+- [Latency](docs/LATENCY.md): where a question's 4 seconds go (measured on 1,562 questions) and how streaming answers fix the wait
 - [Run and record a demo](docs/DEMO.md): start everything on a Mac, a 4-minute demo script, screen recording
 - [Scaling](docs/SCALING.md): who uses an internal tool like this, sizing for a very large company, what gets hard at that scale, stages and the signals that trigger each
 - [Release and deploy](docs/DEPLOY.md): scanned images on GHCR, staging and production, migrations, rollback, scheduled jobs
@@ -138,7 +139,9 @@ curl -s http://127.0.0.1:8000/v1/ask -H "Authorization: Bearer $KEY" \
 API keys (only hashes stored), per-key rate limits, per-user daily budgets, an answer cache
 (a repeated question costs $0 and returns in under a millisecond; identical questions arriving
 together share one LLM call; a thumbs-down removes a wrong answer from the cache), and every
-request in the audit trail. Connection pools, and a spend ledger shared by every instance. `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
+request in the audit trail. Connection pools, and a spend ledger shared by every instance.
+Answers can stream (`POST /v1/ask/stream`): the table appears when the SQL has run (~3.1 s of a
+4 s answer) and the answer types in as it is written ([docs/LATENCY.md](docs/LATENCY.md)). `make api-up` runs the API and Redis in hardened containers. Details: [docs/API.md](docs/API.md).
 
 ### Streamlit UI
 

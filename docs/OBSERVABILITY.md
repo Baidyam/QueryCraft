@@ -294,6 +294,7 @@ standard one did a reverse DNS lookup at startup that took 35 s here
 | `querycraft_ask_total` | status, source (llm, cache, coalesced) | answer outcomes, cache share |
 | `querycraft_cache_events_total` | event (hit, miss, coalesced, stored, evicted, …) | cache health, single-flight |
 | `querycraft_llm_cost_usd_total` | | spend rate |
+| `querycraft_time_to_content_seconds` | endpoint (ask, stream) | time until the user has something to read: the whole answer on `/v1/ask`, the first table or text on `/v1/ask/stream` ([LATENCY.md](LATENCY.md)) |
 | `querycraft_dependency_errors_total` | dependency (redis, audit_db, reader_db) | failing-open events that users don't see |
 | `querycraft_db_pool_size`, `_available`, `_requests_waiting` | pool (reader, app) | saturation |
 

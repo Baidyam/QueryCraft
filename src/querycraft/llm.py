@@ -36,8 +36,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, Protocol, TypeVar
 
+import httpx2  # the HTTP library the openai SDK is built on (not httpx)
 import openai
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -432,6 +434,31 @@ class SqlGenerator(Protocol):
     ) -> tuple[str, Usage]: ...
 
 
+class StreamingExplainer(Protocol):
+    """Optional: a generator that can stream the plain-language answer.
+
+    on_delta receives each piece of text as the model writes it. on_restart
+    means "discard what you have": the model failed mid-answer and the next
+    model in the failover chain starts again from the beginning.
+    """
+
+    def explain_stream(
+        self,
+        question: str,
+        sql: str,
+        columns: list[str],
+        rows: list[tuple[Any, ...]],
+        truncated: bool,
+        on_delta: Callable[[str], None],
+        on_restart: Callable[[], None],
+    ) -> tuple[str, Usage]: ...
+
+
+def _estimate_tokens(text: str) -> int:
+    """About 4 characters per token: used only when a provider reports no usage."""
+    return max(1, len(text) // 4)
+
+
 ANSWER_SYSTEM = (
     "You explain query results to a business user in 1-3 plain sentences of plain text "
     "(no markdown, no bullet points). "
@@ -478,20 +505,31 @@ class OpenAICompatibleClient:
 
     # -------------------------------------------------------------- transport
     def _complete(
-        self, model: str, messages: list[dict[str, Any]], kind: str, **extra: Any
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        kind: str,
+        on_delta: Callable[[str], None] | None = None,
+        **extra: Any,
     ) -> tuple[Any, Usage]:
-        """One model call, recorded in the call log and traced as a generation."""
+        """One model call, recorded in the call log and traced as a generation.
+        With on_delta the response is streamed: each piece of text is passed on
+        as it arrives, and the return value is the same as without it."""
         with tracing.tracer().start_as_current_span(f"llm.{kind}") as span:
             span.set_attribute("langfuse.observation.type", "generation")
             span.set_attribute("gen_ai.system", self.settings.llm_provider)
             span.set_attribute("gen_ai.request.model", model)
+            span.set_attribute("querycraft.stream", on_delta is not None)
             span.set_attribute(
                 "langfuse.observation.input", tracing.as_json(self._redact_messages(messages))
             )
             started = datetime.now(UTC)
             t0 = time.perf_counter()
             try:
-                raw, usage = self._send(model, messages, **extra)
+                if on_delta is None:
+                    raw, usage = self._send(model, messages, **extra)
+                else:
+                    raw, usage = self._send_stream(model, messages, on_delta, **extra)
             except BudgetExceededError:
                 raise  # nothing was sent
             except Exception as e:  # recorded, then re-raised unchanged
@@ -549,8 +587,7 @@ class OpenAICompatibleClient:
     def _redact_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [{**m, "content": self._maybe_redact(str(m.get("content", "")))} for m in messages]
 
-    def _send(self, model: str, messages: list[dict[str, Any]], **extra: Any) -> tuple[Any, Usage]:
-        self.ledger.check()
+    def _request(self, model: str, messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -565,37 +602,130 @@ class OpenAICompatibleClient:
             kwargs["extra_body"] = body
         elif effort:
             kwargs["reasoning_effort"] = effort
-        start = time.perf_counter()
-        try:
-            raw = self.client.chat.completions.create(**kwargs)
-        except openai.NotFoundError as e:
-            raise LLMModelNotFoundError(f"model '{model}' not found: {e.message}") from e
-        except (
-            openai.APIConnectionError,
-            openai.RateLimitError,
-            openai.InternalServerError,
-        ) as e:
-            raise LLMUnavailableError(f"{model}: {type(e).__name__}: {e}") from e
-        except openai.APIStatusError as e:
+        return kwargs
+
+    @staticmethod
+    def _provider_error(model: str, e: Exception) -> Exception | None:
+        """Map an SDK error to ours: unavailable errors fail over, others don't."""
+        if isinstance(e, openai.NotFoundError):
+            return LLMModelNotFoundError(f"model '{model}' not found: {e.message}")
+        if isinstance(
+            e, openai.APIConnectionError | openai.RateLimitError | openai.InternalServerError
+        ):
+            return LLMUnavailableError(f"{model}: {type(e).__name__}: {e}")
+        if isinstance(e, openai.APIStatusError):
             if e.status_code >= 500:  # OpenRouter uses 502/503 when no host can serve
-                raise LLMUnavailableError(f"{model}: HTTP {e.status_code}: {e.message}") from e
-            raise LLMError(f"{type(e).__name__} ({e.status_code}): {e.message}") from e
-        latency = (time.perf_counter() - start) * 1000
-        usage = usage_from_response(self.prices[model], raw, latency, model)
-        self.ledger.record(model, usage)
+                return LLMUnavailableError(f"{model}: HTTP {e.status_code}: {e.message}")
+            return LLMError(f"{type(e).__name__} ({e.status_code}): {e.message}")
+        return None  # anything else propagates unchanged, as before
+
+    def _log_usage(self, model: str, finish: str | None, usage: Usage, stream: bool) -> None:
         log.info(
             "llm call",
             extra={
                 "provider": self.settings.llm_provider,
                 "model": model,
-                "finish": raw.choices[0].finish_reason if raw.choices else None,
+                "finish": finish,
                 "in": usage.input_tokens,
                 "cached": usage.cache_read_tokens,
                 "out": usage.output_tokens,
                 "usd": usage.cost_usd,
                 "ms": usage.latency_ms,
+                "stream": stream,
             },
         )
+
+    def _send(self, model: str, messages: list[dict[str, Any]], **extra: Any) -> tuple[Any, Usage]:
+        self.ledger.check()
+        kwargs = self._request(model, messages, **extra)
+        start = time.perf_counter()
+        try:
+            raw = self.client.chat.completions.create(**kwargs)
+        except openai.OpenAIError as e:
+            mapped = self._provider_error(model, e)
+            if mapped is None:
+                raise
+            raise mapped from e
+        latency = (time.perf_counter() - start) * 1000
+        usage = usage_from_response(self.prices[model], raw, latency, model)
+        self.ledger.record(model, usage)
+        self._log_usage(model, raw.choices[0].finish_reason if raw.choices else None, usage, False)
+        return raw, usage
+
+    def _send_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        on_delta: Callable[[str], None],
+        **extra: Any,
+    ) -> tuple[Any, Usage]:
+        """Streamed call. Returns a response shaped like a non-streamed one, so
+        the call log, the spend ledger and tracing treat both the same way."""
+        self.ledger.check()
+        kwargs = self._request(model, messages, **extra)
+        kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}  # usage arrives in the last chunk
+        parts: list[str] = []
+        reported: Any = None
+        finish: str | None = None
+        served_by = model
+        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        start = time.perf_counter()
+
+        def estimated() -> SimpleNamespace:
+            return SimpleNamespace(
+                prompt_tokens=_estimate_tokens("x" * prompt_chars),
+                completion_tokens=_estimate_tokens("".join(parts)),
+                prompt_tokens_details=None,
+                cost=None,
+            )
+
+        try:
+            for chunk in self.client.chat.completions.create(**kwargs):
+                served_by = getattr(chunk, "model", None) or served_by
+                if getattr(chunk, "usage", None) is not None:
+                    reported = chunk.usage
+                for choice in chunk.choices or []:
+                    if choice.finish_reason:
+                        finish = choice.finish_reason
+                    piece = getattr(choice.delta, "content", None) if choice.delta else None
+                    if piece:
+                        parts.append(piece)
+                        on_delta(piece)
+        except (openai.OpenAIError, httpx2.HTTPError) as e:
+            if parts:  # it failed mid-answer: what was generated is still billed
+                latency = (time.perf_counter() - start) * 1000
+                partial = SimpleNamespace(usage=estimated(), choices=[])
+                self.ledger.record(
+                    model, usage_from_response(self.prices[model], partial, latency, model)
+                )
+            # A connection dropped mid-stream surfaces as a bare httpx error
+            # (httpx2) while iterating: treat it like a refused connection (fail over).
+            mapped = (
+                self._provider_error(model, e)
+                if isinstance(e, openai.OpenAIError)
+                else LLMUnavailableError(f"{model}: stream broke: {type(e).__name__}")
+            )
+            if mapped is None:
+                raise
+            raise mapped from e
+        latency = (time.perf_counter() - start) * 1000
+        if reported is None:
+            log.warning("streamed call reported no usage; tokens estimated", extra={"model": model})
+            reported = estimated()
+        text = "".join(parts)
+        raw = SimpleNamespace(
+            model=served_by,
+            usage=reported,
+            choices=[
+                SimpleNamespace(
+                    finish_reason=finish, message=SimpleNamespace(content=text, refusal=None)
+                )
+            ],
+        )
+        usage = usage_from_response(self.prices[model], raw, latency, model)
+        self.ledger.record(model, usage)
+        self._log_usage(model, finish, usage, True)
         return raw, usage
 
     def _with_failover(self, call: Callable[[str], T]) -> T:
@@ -657,6 +787,21 @@ class OpenAICompatibleClient:
         return self._with_failover(attempt)
 
     # -------------------------------------------------------------- answer
+    @staticmethod
+    def _explain_messages(
+        question: str, columns: list[str], rows: list[tuple[Any, ...]], truncated: bool
+    ) -> list[dict[str, Any]]:
+        preview = [dict(zip(columns, r, strict=False)) for r in rows[:30]]
+        content = (
+            f"Question: {question}\n"
+            f"Result ({len(rows)} rows{', truncated' if truncated else ''}; first 30 shown):\n"
+            f"{json.dumps(preview, default=str, ensure_ascii=False)}"
+        )
+        return [
+            {"role": "system", "content": ANSWER_SYSTEM},
+            {"role": "user", "content": content},
+        ]
+
     def explain(
         self,
         question: str,
@@ -665,20 +810,45 @@ class OpenAICompatibleClient:
         rows: list[tuple[Any, ...]],
         truncated: bool,
     ) -> tuple[str, Usage]:
-        preview = [dict(zip(columns, r, strict=False)) for r in rows[:30]]
-        content = (
-            f"Question: {question}\n"
-            f"Result ({len(rows)} rows{', truncated' if truncated else ''}; first 30 shown):\n"
-            f"{json.dumps(preview, default=str, ensure_ascii=False)}"
-        )
-        messages = [
-            {"role": "system", "content": ANSWER_SYSTEM},
-            {"role": "user", "content": content},
-        ]
+        messages = self._explain_messages(question, columns, rows, truncated)
         spent = Usage()
 
         def attempt(model: str) -> tuple[str, Usage]:
             raw, usage = self._complete(model, messages, "answer")
+            spent.add(usage)
+            text = (raw.choices[0].message.content or "").strip() if raw.choices else ""
+            if not text:
+                raise LLMOutputError(f"{model}: empty answer from model")
+            return text, spent
+
+        return self._with_failover(attempt)
+
+    def explain_stream(
+        self,
+        question: str,
+        sql: str,
+        columns: list[str],
+        rows: list[tuple[Any, ...]],
+        truncated: bool,
+        on_delta: Callable[[str], None],
+        on_restart: Callable[[], None],
+    ) -> tuple[str, Usage]:
+        """explain(), streamed. Same prompt, same failover: if a model fails after
+        it has started writing, on_restart() tells the caller to discard the
+        partial text before the next model starts again."""
+        messages = self._explain_messages(question, columns, rows, truncated)
+        spent = Usage()
+        started = [False]
+
+        def emit(piece: str) -> None:
+            started[0] = True
+            on_delta(piece)
+
+        def attempt(model: str) -> tuple[str, Usage]:
+            if started[0]:
+                on_restart()
+                started[0] = False
+            raw, usage = self._complete(model, messages, "answer", on_delta=emit)
             spent.add(usage)
             text = (raw.choices[0].message.content or "").strip() if raw.choices else ""
             if not text:

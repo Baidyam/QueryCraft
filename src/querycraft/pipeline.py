@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -34,7 +35,7 @@ from querycraft.llm import (
     Usage,
     record_llm_calls,
 )
-from querycraft.output_filter import sanitize
+from querycraft.output_filter import SafeStream, sanitize
 from querycraft.pools import Connector
 from querycraft.prompts import PromptBuilder
 from querycraft.redact import redact
@@ -45,6 +46,18 @@ if TYPE_CHECKING:
     from querycraft.pools import Pools
 
 log = logging.getLogger(__name__)
+
+
+EventSink = Callable[[str, dict[str, Any]], None]
+"""Receives progress while a question is answered (used for streaming):
+
+    status          {"step": "drafting_sql" | "repairing_sql" | "running_sql" | "explaining"}
+    result          {"sql", "columns", "rows", "row_count", "truncated", "assumptions"}
+    answer_delta    {"text"}: the next piece of the plain-language answer, filtered
+    answer_restart  {}: discard the answer so far (a model failed mid-answer)
+
+The final, authoritative AskResult is still what ask() returns.
+"""
 
 
 def _shown(text: str | None, field: str) -> str | None:
@@ -174,9 +187,11 @@ class QueryEngine:
         *,
         explain: bool = True,
         ctx: RequestContext | None = None,
+        on_event: EventSink | None = None,
     ) -> AskResult:
         """Answer one question: traced, recorded in the audit trail, never raises
-        for model/SQL problems (they become status="failed" / "refused")."""
+        for model/SQL problems (they become status="failed" / "refused").
+        on_event, if given, receives progress as it happens (see EventSink)."""
         ctx = ctx or RequestContext(user_id=self.settings.querycraft_user)
         result = AskResult(question=question, status="failed")
         t0 = time.perf_counter()
@@ -207,7 +222,7 @@ class QueryEngine:
                 messages=[{"role": "user", "content": self.prompts.user_message(question)}],
             )
             try:
-                self._run(conv, result, explain=explain)
+                self._run(conv, result, explain=explain, emit=_Emitter(on_event, t0, result))
             except LLMRefusalError as e:
                 result.status, result.error = "refused", str(e)
             except BudgetExceededError as e:
@@ -279,9 +294,10 @@ class QueryEngine:
             )
 
     # ------------------------------------------------------------------ stages
-    def _run(self, conv: Conversation, result: AskResult, *, explain: bool) -> None:
+    def _run(self, conv: Conversation, result: AskResult, *, explain: bool, emit: _Emitter) -> None:
         max_attempts = 1 + self.settings.max_repairs
-        for _ in range(max_attempts):
+        for n in range(max_attempts):
+            emit("status", {"step": "drafting_sql" if n == 0 else "repairing_sql"})
             t = time.perf_counter()
             gen = self.generator.generate(conv)
             self._timing(result, "llm_generate", t)
@@ -302,6 +318,7 @@ class QueryEngine:
             # Hold a database connection only while the SQL runs, not during
             # the LLM calls around it (seconds each): with a pool, holding it
             # would cap concurrent questions at the pool size.
+            emit("status", {"step": "running_sql"})
             with self.connect() as conn:
                 stage, error = self._execute(conn, draft.sql, result)
             if stage is None:
@@ -319,14 +336,55 @@ class QueryEngine:
             return
 
         result.status = "answered"
+        emit.mark("result_ready")
+        emit(
+            "result",
+            {
+                "sql": result.sql,
+                "columns": list(result.columns),
+                "rows": [list(r) for r in result.rows],
+                "row_count": len(result.rows),
+                "truncated": result.truncated,
+                "assumptions": list(result.assumptions),
+            },
+        )
         if explain:
+            emit("status", {"step": "explaining"})
             t = time.perf_counter()
-            text, usage = self.generator.explain(
-                result.question, result.sql or "", result.columns, result.rows, result.truncated
-            )
+            text, usage = self._explain(result, emit)
             self._timing(result, "llm_explain", t)
             result.usage.add(usage)
             result.answer = _shown(text, "answer")
+
+    def _explain(self, result: AskResult, emit: _Emitter) -> tuple[str, Usage]:
+        """LLM call 2. Streamed piece by piece when someone is listening and the
+        generator can stream; every piece goes through SafeStream first."""
+        args = (result.question, result.sql or "", result.columns, result.rows, result.truncated)
+        streamer = getattr(self.generator, "explain_stream", None)
+        if not emit.listening or streamer is None:
+            text, usage = self.generator.explain(*args)
+            if emit.listening:  # a generator that can't stream: the answer in one piece
+                emit.mark("answer_first_text")
+                emit("answer_delta", {"text": _shown(text, "answer") or ""})
+            return text, usage
+        safe = SafeStream()
+
+        def on_delta(piece: str) -> None:
+            new = safe.feed(piece)
+            if new:
+                emit.mark("answer_first_text")
+                emit("answer_delta", {"text": new})
+
+        def on_restart() -> None:
+            safe.restart()
+            emit("answer_restart", {})
+
+        text, usage = streamer(*args, on_delta, on_restart)
+        rest = safe.finish()
+        if rest:
+            emit.mark("answer_first_text")
+            emit("answer_delta", {"text": rest})
+        return text, usage
 
     def _execute(
         self, conn: psycopg.Connection[Any], sql: str, result: AskResult
@@ -440,3 +498,28 @@ def build_engine(
         recorder=recorder,
         glossary_hash=file_fingerprint(glossary_path),
     )
+
+
+class _Emitter:
+    """Sends engine events to the listener, if any, and records when the user
+    first had something to look at (timings_ms: result_ready, answer_first_text,
+    in ms from the start of the question). A failing listener is logged, never
+    allowed to break the answer."""
+
+    def __init__(self, sink: EventSink | None, t0: float, result: AskResult) -> None:
+        self._sink, self._t0, self._result = sink, t0, result
+
+    @property
+    def listening(self) -> bool:
+        return self._sink is not None
+
+    def mark(self, key: str) -> None:
+        self._result.timings_ms.setdefault(key, round((time.perf_counter() - self._t0) * 1000, 1))
+
+    def __call__(self, event: str, data: dict[str, Any]) -> None:
+        if self._sink is None:
+            return
+        try:
+            self._sink(event, data)
+        except Exception as e:
+            log.warning("event listener failed", extra={"event": event, "error": repr(e)})

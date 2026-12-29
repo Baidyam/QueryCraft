@@ -104,6 +104,28 @@ def test_http_ask_is_audited_with_the_key_user(engine: Any, audit_settings: Sett
     assert first_row is not None and first_row["feedback"][0]["rating"] == 1
 
 
+def test_streamed_answer_runs_real_sql_and_is_audited(
+    engine: Any, audit_settings: Settings
+) -> None:
+    from querycraft.ui.client import parse_sse
+
+    key, _ = create_key(audit_settings, user_id="sam", name="stream", rate_per_minute=10)
+    gen = ScriptedGenerator([draft(sql=SQL)], answer="There are N orders.")
+    auth = {"Authorization": f"Bearer {key}"}
+    with _client(audit_settings, engine(gen)) as c:
+        r = c.post("/v1/ask/stream", json={"question": "How many orders?"}, headers=auth)
+    events = list(parse_sse(iter(r.text.split("\n"))))
+    kinds = [k for k, _ in events]
+    assert kinds.index("result") < kinds.index("answer_delta") < kinds.index("done")
+    result = dict(events)["result"]
+    assert result["columns"] == ["orders"] and result["rows"][0][0] > 0  # the real sample
+    done = dict(events)["done"]
+    row = get_query(audit_settings.require_app_url(), done["query_id"])
+    assert row is not None and row["user_id"] == "sam" and row["status"] == "answered"
+    # When the table was ready vs the whole answer: what streaming saves.
+    assert 0 < row["timings"]["result_ready"] <= row["timings"]["total"]
+
+
 def test_daily_budget_is_read_from_the_audit_trail(engine: Any, audit_settings: Settings) -> None:
     key, _ = create_key(audit_settings, user_id="frank", name="budget", daily_budget_usd=0)
     with _client(audit_settings, engine(ScriptedGenerator([]))) as c:
