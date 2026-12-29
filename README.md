@@ -8,6 +8,8 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-cache-DC382D?logo=redis&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Langfuse-425CC7?logo=opentelemetry&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-metrics-E6522C?logo=prometheus&logoColor=white)
+![Grafana](https://img.shields.io/badge/Grafana-dashboards%20%26%20alerts-F46800?logo=grafana&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -84,7 +86,9 @@ All 28 decisions: [ARCHITECTURE.md, decisions log](docs/ARCHITECTURE.md).
 | Database | PostgreSQL 16, psycopg 3 with connection pools | analytics data (read-only), audit trail, spend ledger, API keys |
 | Cache | Redis 7 | answer cache, single-flight locks, rate limits |
 | UI | Streamlit, Altair | chat UI with automatic charts |
-| Observability | OpenTelemetry + Langfuse, Prometheus, Grafana | traces, metrics, dashboards and alerts as code |
+| LLM tracing | OpenTelemetry + Langfuse | one trace per question: prompts, model outputs, SQL, tokens, cost |
+| Metrics | Prometheus | API traffic, error rates, latency, cache, DB pool saturation, time-to-content |
+| System health | Grafana | health dashboards and 14 alert rules (email and webhook), provisioned as code |
 | Infrastructure | Docker Compose, GitHub Actions, GHCR | hardened containers, CI, scanned images |
 | Quality | pytest, ruff, mypy, custom eval harness | ~300 unit and ~110 integration tests, eval gate |
 
@@ -112,6 +116,7 @@ All 28 decisions: [ARCHITECTURE.md, decisions log](docs/ARCHITECTURE.md).
 - `POST /v1/ask/stream`: progress, the table as soon as the SQL has run, then the answer as it is written, through a streaming-safe output filter so a link split across chunks never shows.
 
 **Observability** (`audit.py`, `tracing.py`, `api/metrics.py`)
+- **Grafana system-health dashboard** (provisioned as code): questions answered, p95 latency, LLM cost and budget used, calls served by the backup model, latency trends, failed or repaired questions, rejected SQL by reason, negative feedback and eval accuracy per run. **14 alert rules** (API down, 5xx ratio, slow answers, DB pool saturation, Redis/DB errors, primary model failing, spend, retention, eval accuracy) notify by email and webhook.
 - Every question is stored with its SQL attempts, LLM calls, tokens, cost, per-step timings, git SHA and prompt hashes; `querycraft show <id>` reconstructs any answer.
 - PII (emails, phones, CPF/CNPJ, card numbers) is masked before storing or tracing; a 92-day retention job has an alert if it stops running.
 
