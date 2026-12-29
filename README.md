@@ -2,7 +2,7 @@
 
 **A production-oriented text-to-SQL system: business users ask questions in plain English and get a checked SQL query, the result table, a chart and a short answer, over a real 1.5M-row e-commerce database.**
 
-[![CI](https://github.com/Baidyam/QueryCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/Baidyam/QueryCraft/actions/workflows/ci.yml)
+[![CI](https://github.com/Baidyam/QueryCraft-Text-to-SQL-Ecommerce/actions/workflows/ci.yml/badge.svg)](https://github.com/Baidyam/QueryCraft-Text-to-SQL-Ecommerce/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
@@ -203,8 +203,8 @@ docs/                 architecture, evaluation, API, latency, scaling, deploy, e
 **Prerequisites:** Python 3.11+, Docker, [uv](https://docs.astral.sh/uv/), an [OpenRouter](https://openrouter.ai/keys) API key (or another provider, or Ollama locally for $0), and the [Olist dataset](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce).
 
 ```bash
-git clone https://github.com/Baidyam/QueryCraft.git
-cd QueryCraft
+git clone https://github.com/Baidyam/QueryCraft-Text-to-SQL-Ecommerce.git
+cd QueryCraft-Text-to-SQL-Ecommerce
 kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
 cp .env.example .env      # add OPENROUTER_API_KEY, change every password; never commit .env

@@ -29,7 +29,7 @@ from querycraft.ui.format import fmt_cost, fmt_number, md_escape
 
 API_URL = os.environ.get("QUERYCRAFT_API_URL", "http://127.0.0.1:8000")
 SERVER_KEY = os.environ.get("QUERYCRAFT_API_KEY", "")
-REPO_URL = "https://github.com/Baidyam/QueryCraft"
+REPO_URL = "https://github.com/Baidyam/QueryCraft-Text-to-SQL-Ecommerce"
 
 # Single-series charts use one hue; categorical slots decorate topic cards only.
 SERIES = "#257de0"
